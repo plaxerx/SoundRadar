@@ -1,0 +1,4 @@
+# Keep build artifacts out of OneDrive: sync locking breaks build scripts
+# ("output path is not a writable directory") and would sync gigabytes.
+[build]
+target-dir = "C:/Users/mikke/.cargo-target/soundscout"
