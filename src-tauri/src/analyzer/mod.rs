@@ -5,9 +5,16 @@
 //! bucket keeps its *own* adaptive noise floor. That way a loud sound on one
 //! side only desensitizes its own direction — a faint sound elsewhere still
 //! spikes above its local floor and gets its own wedge.
+//!
+//! IMPORTANT design note on gain vs. gate: because every detection is measured
+//! as `level - adaptive_floor`, any constant multiplier applied to the input is
+//! absorbed by the floor within a second and has no lasting effect. Controls
+//! that need to change *how much shows up* (overall sensitivity, per-band
+//! weighting) therefore move the detection **gate** in dB rather than scaling
+//! energy.
 
 use rustfft::num_complex::Complex;
-use rustfft::FftPlanner;
+use rustfft::{Fft, FftPlanner};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -20,28 +27,29 @@ use crate::audio::CaptureBuffer;
 
 /// Analyzer tuning shared with the UI thread; sliders apply instantly.
 pub struct AnalyzerParams {
+    /// 0..1 — lowers the detection gate (does NOT scale input energy).
     pub sensitivity: f32,
     pub rear_bias: f32,
-    /// Route mono, center-panned audio (voice chat) to a center glow.
+    /// Route non-positional (centered/correlated) audio to the center dot.
     pub comms_filter: bool,
-    /// Per-band gain multipliers: [low, mid, high].
+    /// Per-band weighting [low, mid, high]; applied as a gate offset in dB.
     pub band_gains: [f32; 3],
-    /// 0..1 — compress dynamics so faint sounds show up and sustained loud
-    /// sounds get absorbed into the noise floor.
+    /// Muted bands emit nothing AND are excluded from the cross-band spill
+    /// veto, so muting can never hide another band's sources.
+    pub band_muted: [bool; 3],
+    /// 0..1 — widens the green (sustained faint directional) channel and makes
+    /// those sources hold longer.
     pub faint_boost: f32,
     /// 0..1 — suppress diffuse ambient sound. A real source is localized in
     /// one direction; ambience spreads energy over many buckets at once, so
     /// subtracting the spatial average keeps only localized spikes.
     pub ambient_filter: f32,
-    /// 0..1 — attenuate the listener's own sounds. Own gunshots/footsteps are
-    /// rendered front-centered at near-max loudness; distant sources are
-    /// quieter and directional.
+    /// 0..1 — attenuate the listener's own sounds (front-centered, near-max).
     pub self_filter: f32,
     /// Append per-frame pulse data to a JSONL file for offline tuning.
     pub session_log: bool,
 }
 
-const FFT_SIZE: usize = 2048;
 // Deliberately non-contiguous bands with guard gaps between them, so that a
 // mid-range source's harmonic skirts don't automatically light up low and
 // high. Low = drum/bass/vehicle fundamentals, mid = melodic body, voices,
@@ -58,10 +66,19 @@ const NUM_BUCKETS: usize = 36;
 const BUCKET_DEG: f32 = 360.0 / NUM_BUCKETS as f32;
 /// Max simultaneous directional sources shown per band.
 const MAX_TRACKS: usize = 3;
+/// Target analysis window length. FFT size scales with the device sample rate
+/// so frequency resolution stays constant whether the endpoint runs at 44.1,
+/// 48, 96 or 192 kHz (a fixed 2048 gave only 3 usable bins in the low band at
+/// 96 kHz).
+const TARGET_WINDOW_S: f32 = 0.0427;
+/// Highest frequency we analyze.
+const MAX_HZ: f32 = 8000.0;
+/// Session logs roll over to a new file after this many lines (~2 hours).
+const MAX_LOG_LINES: u64 = 400_000;
 
 #[derive(Serialize, Clone)]
 struct Pulse {
-    /// Stable id of the tracked source (for movement trails). 0 = untracked.
+    /// Stable id of the tracked source. 0 = untracked.
     id: u32,
     angle: Option<f32>,
     strength: f32,
@@ -77,12 +94,21 @@ struct Pulse {
 struct AudioFrame {
     pulses: Vec<Pulse>,
     overall: f32,
-    /// Non-directional (voice/comms) energy, rendered as a center glow.
+    /// Non-positional (voice/music/centered) energy, shown as a center glow.
     center: f32,
-    /// A confident new source just appeared in the rear 120-degree sector.
+    /// A faint new source just appeared in the rear 120-degree sector.
     rear_alert: bool,
     channels: u16,
     surround: bool,
+    // --- diagnostics: "is audio actually reaching me?" ---
+    /// Broadband capture RMS mapped to 0..1 over -90..0 dBFS.
+    input_level: f32,
+    /// Raw capture level in dBFS (-120 when silent).
+    input_db: f32,
+    sample_rate: u32,
+    fft_size: u32,
+    /// Per-band level after gating, for the diagnostics readout.
+    band_levels: [f32; 3],
 }
 
 /// A directional source followed across frames so wedges move smoothly
@@ -108,7 +134,7 @@ impl Track {
 struct BandState {
     /// Adaptive noise floor (dB) per angular bucket.
     bucket_floors: [f32; NUM_BUCKETS],
-    /// Adaptive floor for the band's total energy (mono display + comms glow).
+    /// Adaptive floor for the band's total energy (mono display fallback).
     total_floor_db: f32,
     total_smoothed: f32,
     tracks: Vec<Track>,
@@ -117,12 +143,53 @@ struct BandState {
 impl BandState {
     fn new() -> Self {
         BandState {
-            bucket_floors: [-100.0; NUM_BUCKETS],
-            total_floor_db: -90.0,
+            bucket_floors: [FLOOR_MIN_DB; NUM_BUCKETS],
+            total_floor_db: FLOOR_MIN_DB,
             total_smoothed: 0.0,
             tracks: Vec::new(),
         }
     }
+}
+
+/// Lowest value an adaptive floor can hold. Digital silence bottoms out around
+/// -120 dB given our epsilon, so this is effectively "no clamp" — the previous
+/// -100 clamp interacted badly with quiet sources.
+const FLOOR_MIN_DB: f32 = -130.0;
+
+/// Track an adaptive noise floor toward `db`.
+///
+/// Drops fast (the floor should follow a sound ending immediately) and rises
+/// slowly (so a sustained sound gradually stops counting as an event). When
+/// the floor is far *below* the signal — startup, or a device change — it
+/// catches up quickly instead of leaving the display saturated for seconds.
+fn adapt_floor(floor: &mut f32, db: f32) {
+    let gap = db - *floor;
+    let k = if gap < 0.0 {
+        0.3
+    } else if gap > 30.0 {
+        0.25
+    } else {
+        0.015
+    };
+    *floor = (*floor + gap * k).max(FLOOR_MIN_DB);
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-9 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// FFT length giving a ~43 ms window at any sample rate (power of two).
+fn fft_size_for(rate: u32) -> usize {
+    let target = (rate as f32 * TARGET_WINDOW_S).max(1.0);
+    let mut n = 1024usize;
+    while (n as f32) < target && n < 8192 {
+        n *= 2;
+    }
+    n
 }
 
 /// Compass angles (degrees, 0 = front/N, clockwise) for standard WASAPI
@@ -152,41 +219,6 @@ fn channel_angles(channels: usize) -> Option<Vec<Option<f32>>> {
     }
 }
 
-/// Detect non-positional audio so it lights the center dot instead of
-/// jamming the directional display. Two cases share one signature —
-/// left/right channels that are highly correlated and evenly balanced:
-/// voice chat (mono, identical L/R) and game music / symmetric ambience
-/// (stereo but centered). Real 3D-positioned sounds always decorrelate the
-/// channels (HRTF, pan, reverb), so the moment a positional sound plays on
-/// top, correlation drops and the needles come back.
-fn detect_comms(channel_data: &[Vec<f32>]) -> bool {
-    if channel_data.len() < 2 {
-        return false;
-    }
-    let l = &channel_data[0];
-    let r = &channel_data[1];
-    let mut dot = 0.0f64;
-    let mut el = 0.0f64;
-    let mut er = 0.0f64;
-    for i in 0..l.len() {
-        dot += (l[i] as f64) * (r[i] as f64);
-        el += (l[i] as f64) * (l[i] as f64);
-        er += (r[i] as f64) * (r[i] as f64);
-    }
-    let total = el + er;
-    if total < 1e-10 {
-        return false;
-    }
-    let corr = dot / (el.sqrt() * er.sqrt() + 1e-12);
-    let pan = (er - el) / total;
-    let rest: f64 = channel_data
-        .iter()
-        .skip(2)
-        .map(|c| c.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>())
-        .sum();
-    corr > 0.85 && pan.abs() < 0.06 && total > rest * 2.5
-}
-
 fn bucket_of(angle_deg: f32) -> usize {
     let a = angle_deg.rem_euclid(360.0);
     ((a / BUCKET_DEG) as usize).min(NUM_BUCKETS - 1)
@@ -208,20 +240,23 @@ pub fn run(
     stop: Arc<AtomicBool>,
 ) {
     let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    let hann: Vec<f32> = (0..FFT_SIZE)
-        .map(|i| {
-            let x = std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32;
-            x.sin() * x.sin()
-        })
-        .collect();
+    let mut fft: Option<Arc<dyn Fft<f32>>> = None;
+    let mut fft_size = 0usize;
+    let mut hann: Vec<f32> = Vec::new();
+    let mut scratch: Vec<Complex<f32>> = Vec::new();
 
     let mut band_states: Vec<BandState> = (0..BANDS.len()).map(|_| BandState::new()).collect();
+    // Non-positional (centered) energy gets its own adaptive floor + envelope.
+    let mut center_floor_db = FLOOR_MIN_DB;
+    let mut center_smoothed = 0.0f32;
+
     let mut next_track_id: u32 = 1;
     let mut log_writer: Option<BufWriter<File>> = None;
+    let mut log_lines: u64 = 0;
+    let mut log_part: u32 = 0;
     let mut log_frames: u32 = 0;
     let log_epoch = Instant::now();
-    let mut scratch = vec![Complex::new(0.0f32, 0.0); FFT_SIZE];
+
     let mut channel_data: Vec<Vec<f32>> = Vec::new();
     // Per-channel power spectra up to the highest analyzed bin.
     let mut spectra: Vec<Vec<f32>> = Vec::new();
@@ -235,19 +270,42 @@ pub fn run(
     let mut coh_im: Vec<f32> = Vec::new();
     let mut coh_ll: Vec<f32> = Vec::new();
     let mut coh_rr: Vec<f32> = Vec::new();
+    let mut vote_w: Vec<f32> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(16));
+
+        // Re-plan the FFT if the device sample rate changed.
+        let wanted_rate = {
+            let b = buffer.lock().unwrap();
+            b.sample_rate
+        };
+        if wanted_rate == 0 {
+            continue;
+        }
+        let wanted_size = fft_size_for(wanted_rate);
+        if wanted_size != fft_size {
+            fft_size = wanted_size;
+            fft = Some(planner.plan_fft_forward(fft_size));
+            hann = (0..fft_size)
+                .map(|i| {
+                    let x = std::f32::consts::PI * i as f32 / (fft_size - 1) as f32;
+                    x.sin() * x.sin()
+                })
+                .collect();
+            scratch = vec![Complex::new(0.0f32, 0.0); fft_size];
+        }
+        let Some(fft) = fft.as_ref() else { continue };
 
         let (channels, sample_rate) = {
             let b = buffer.lock().unwrap();
             let channels = b.channels;
             let sample_rate = b.sample_rate;
-            if channels == 0 || sample_rate == 0 || b.samples.len() < channels * FFT_SIZE {
+            if channels == 0 || sample_rate == 0 || b.samples.len() < channels * fft_size {
                 continue;
             }
             channel_data.resize_with(channels, Vec::new);
-            let start = b.samples.len() - channels * FFT_SIZE;
+            let start = b.samples.len() - channels * fft_size;
             for (ch, out) in channel_data.iter_mut().enumerate() {
                 out.clear();
                 out.extend(
@@ -255,38 +313,52 @@ pub fn run(
                         .iter()
                         .skip(start + ch)
                         .step_by(channels)
-                        .take(FFT_SIZE),
+                        .take(fft_size),
                 );
             }
             (channels, sample_rate)
         };
 
-        let (sens, rear_bias, comms_filter, band_gains, faint, ambient, self_filter, session_log) = {
+        let (sens, rear_bias, comms_filter, band_gains, band_muted, faint, ambient, self_filter, session_log) = {
             let p = params.lock().unwrap();
             (
                 p.sensitivity,
                 p.rear_bias,
                 p.comms_filter,
                 p.band_gains,
+                p.band_muted,
                 p.faint_boost,
                 p.ambient_filter,
                 p.self_filter,
                 p.session_log,
             )
         };
-        let is_comms = comms_filter && detect_comms(&channel_data);
-        // Sensitivity is a pure input-gain boost to offset a low Windows
-        // volume slider: 0% = unity (normal volume), 100% = 10x amplitude.
-        let energy_gain = {
-            let g = 1.0 + 9.0 * sens;
-            g * g
-        };
-        let gate_db = 9.0;
-        let gamma = 0.7f32;
-        let k_up = 0.015;
 
-        let bin_hz = sample_rate as f32 / FFT_SIZE as f32;
-        let max_bin = ((8000.0 / bin_hz).floor() as usize).min(FFT_SIZE / 2);
+        // --- capture level (pre-analysis) so the UI can prove audio arrives ---
+        let mut sum_sq = 0.0f64;
+        let mut n_samples = 0usize;
+        for ch in channel_data.iter() {
+            for s in ch.iter() {
+                sum_sq += (*s as f64) * (*s as f64);
+                n_samples += 1;
+            }
+        }
+        let rms = if n_samples > 0 {
+            (sum_sq / n_samples as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        let input_db = 20.0 * (rms + 1e-12).log10();
+        let input_level = ((input_db + 90.0) / 90.0).clamp(0.0, 1.0);
+
+        // Sensitivity moves the detection GATE, not the input gain: a constant
+        // gain is cancelled by the adaptive floors within a second.
+        let gate_db = 18.0 - 16.0 * sens;
+        let gamma = 0.7f32;
+
+        let bin_hz = sample_rate as f32 / fft_size as f32;
+        let max_bin = ((MAX_HZ / bin_hz).floor() as usize).min(fft_size / 2);
+        let nbins = max_bin + 1;
 
         // FFT per channel, keep power spectra for per-bin direction work.
         spectra.resize_with(channels, Vec::new);
@@ -297,40 +369,49 @@ pub fn run(
             fft.process(&mut scratch);
             if ch == 0 {
                 spec_c0.clear();
-                spec_c0.extend_from_slice(&scratch[..=max_bin]);
+                spec_c0.extend_from_slice(&scratch[..nbins]);
             } else if ch == 1 {
                 spec_c1.clear();
-                spec_c1.extend_from_slice(&scratch[..=max_bin]);
+                spec_c1.extend_from_slice(&scratch[..nbins]);
             }
             let out = &mut spectra[ch];
             out.clear();
-            out.extend(
-                (0..=max_bin).map(|i| scratch[i].norm_sqr() / FFT_SIZE as f32 * energy_gain),
-            );
+            out.extend((0..nbins).map(|i| scratch[i].norm_sqr() / fft_size as f32));
         }
 
-        // --- per-bin direction-vote weights (precedence effect) ---
-        // Human hearing localizes on the first-arriving transient and ignores
-        // the diffuse reverb tail; we do the same. A bin votes strongly when
-        // (a) its energy just jumped (onset = direct sound) and, in stereo,
-        // (b) left/right are coherent (direct) rather than diffuse (reverb).
-        // This is what keeps a gunshot's high-frequency crack pointing at the
-        // shooter instead of wandering with the echo tail.
-        let nbins = max_bin + 1;
         if prev_power.len() != nbins {
             prev_power = vec![0.0; nbins];
             coh_re = vec![0.0; nbins];
             coh_im = vec![0.0; nbins];
             coh_ll = vec![1e-12; nbins];
             coh_rr = vec![1e-12; nbins];
+            vote_w = vec![0.0; nbins];
         }
-        let mut vote_w = vec![0.0f32; nbins];
-        let use_coherence = channels == 2 && spec_c1.len() == nbins;
+
+        let use_coherence = channels >= 2 && spec_c1.len() == nbins;
+        let has_center_channel = matches!(channels, 6 | 8);
+
+        // --- per-bin vote weights + non-positional (center) routing ---
+        //
+        // Two effects combine per frequency bin:
+        //  * Precedence effect: human hearing localizes on the first-arriving
+        //    transient and ignores the diffuse reverb tail. Bins whose energy
+        //    just jumped (onset flux) and whose channels are coherent (direct
+        //    sound, not reverb) vote strongly.
+        //  * Center routing: voice chat and centered music are near-perfectly
+        //    correlated and dead-centre. Previously ONE global detector blanked
+        //    every band when it tripped, so a centered music bed could hide a
+        //    panned footstep entirely. Now the decision is per bin: only the
+        //    correlated bins are pulled out into the center glow, and anything
+        //    genuinely panned keeps its wedge.
+        let mut center_energy = 0.0f32;
         for i in 0..nbins {
             let p_now: f32 = spectra.iter().map(|s| s[i]).sum();
             let flux_norm = ((p_now - prev_power[i]).max(0.0)) / (p_now + 1e-12);
             prev_power[i] = p_now;
             let mut w = 0.25 + 0.75 * flux_norm;
+
+            let mut center_score = 0.0f32;
             if use_coherence {
                 let cross = spec_c0[i] * spec_c1[i].conj();
                 let k = 0.25f32;
@@ -342,8 +423,40 @@ pub fn run(
                     / (coh_ll[i] * coh_rr[i] + 1e-18))
                     .clamp(0.0, 1.0);
                 w *= 0.3 + 0.7 * coh;
+
+                if has_center_channel {
+                    // Surround: "non-positional" means the dedicated C channel
+                    // carries this bin.
+                    let c = spectra[2][i];
+                    let tot: f32 = spectra.iter().map(|s| s[i]).sum::<f32>() + 1e-12;
+                    center_score = smoothstep(0.45, 0.80, c / tot);
+                } else {
+                    // Stereo: highly correlated AND dead-centre.
+                    let l = spectra[0][i];
+                    let r = spectra[1][i];
+                    let e = l + r;
+                    let pan = if e > 1e-12 { ((r - l) / e).abs() } else { 1.0 };
+                    center_score = smoothstep(0.88, 0.985, coh) * smoothstep(0.12, 0.04, pan);
+                }
+            }
+
+            center_energy += p_now * center_score;
+            if comms_filter {
+                w *= 1.0 - center_score;
             }
             vote_w[i] = w;
+        }
+
+        // Center glow level, with its own floor so it behaves like a band.
+        let center_db = 10.0 * (center_energy + 1e-12).log10();
+        adapt_floor(&mut center_floor_db, center_db);
+        let center_raw = ((center_db - center_floor_db - gate_db) / 25.0)
+            .clamp(0.0, 1.0)
+            .powf(gamma);
+        if center_raw > center_smoothed {
+            center_smoothed = center_raw;
+        } else {
+            center_smoothed *= 0.92;
         }
 
         // Speaker angle map with rear emphasis applied.
@@ -367,22 +480,27 @@ pub fn run(
         });
 
         let mut pulses: Vec<Pulse> = Vec::new();
-        let mut overall = 0.0f32;
+        let mut band_levels = [0.0f32; 3];
 
         for (bi, (name, lo, hi)) in BANDS.iter().enumerate() {
-            let lo_bin = (lo / bin_hz).ceil() as usize;
+            let lo_bin = ((lo / bin_hz).ceil() as usize).min(max_bin);
             let hi_bin = ((hi / bin_hz).floor() as usize).min(max_bin);
+            if lo_bin > hi_bin {
+                continue;
+            }
             let state = &mut band_states[bi];
 
-            // --- band total (for mono display, comms glow, overall level) ---
+            // Band weighting is a gate offset in dB (a linear multiplier would
+            // be swallowed by the adaptive floor). 300% ≈ 9.5 dB more sensitive.
+            let band_gate = gate_db - 20.0 * band_gains[bi].max(0.01).log10();
+
+            // --- band total (mono fallback + diagnostics readout) ---
             let total: f32 = (lo_bin..=hi_bin)
                 .map(|bin| spectra.iter().map(|s| s[bin]).sum::<f32>())
-                .sum::<f32>()
-                * band_gains[bi];
+                .sum();
             let db = 10.0 * (total + 1e-12).log10();
-            let k = if db < state.total_floor_db { 0.3 } else { k_up };
-            state.total_floor_db += (db - state.total_floor_db) * k;
-            let raw_total = ((db - state.total_floor_db - gate_db) / 25.0)
+            adapt_floor(&mut state.total_floor_db, db);
+            let raw_total = ((db - state.total_floor_db - band_gate) / 25.0)
                 .clamp(0.0, 1.0)
                 .powf(gamma);
             // Piano-key envelope: instant attack, reverb-like decay. This is
@@ -392,17 +510,16 @@ pub fn run(
             } else {
                 state.total_smoothed *= 0.92;
             }
-            overall = overall.max(state.total_smoothed);
+            band_levels[bi] = state.total_smoothed;
 
             let directional_possible = channels >= 2;
-            if is_comms || !directional_possible {
-                // No wedges this frame; let existing tracks decay.
+            if !directional_possible {
                 for t in state.tracks.iter_mut() {
                     t.strength *= 0.7;
                     t.fresh = false;
                 }
                 state.tracks.retain(|t| t.strength > 0.03);
-                if !directional_possible && state.total_smoothed > 0.01 {
+                if state.total_smoothed > 0.01 {
                     pulses.push(Pulse {
                         id: 0,
                         angle: None,
@@ -413,218 +530,222 @@ pub fn run(
                         subtle: false,
                     });
                 }
-            } else {
-                // --- angular energy histogram from per-bin directions ---
-                let mut hist = [0.0f32; NUM_BUCKETS];
-                for bin in lo_bin..=hi_bin {
-                    let (angle, energy) = if let Some(map) = &adjusted {
-                        let mut x = 0.0f32;
-                        let mut y = 0.0f32;
-                        let mut used = 0.0f32;
-                        for (ch, entry) in map.iter().enumerate() {
-                            if let Some((d, w)) = entry {
-                                let e = spectra[ch][bin] * w;
-                                let r = d.to_radians();
-                                x += e * r.sin();
-                                y += e * r.cos();
-                                used += e;
-                            }
-                        }
-                        if used < 1e-12 {
-                            continue;
-                        }
-                        (x.atan2(y).to_degrees(), used)
-                    } else {
-                        let l = spectra[0][bin];
-                        let r = spectra[1][bin];
-                        let e = l + r;
-                        if e < 1e-12 {
-                            continue;
-                        }
-                        let pan = ((r - l) / e).clamp(-1.0, 1.0);
-                        (pan * 90.0, e)
-                    };
-                    hist[bucket_of(angle)] += energy * vote_w[bin] * band_gains[bi];
-                }
+                continue;
+            }
 
-                // --- per-bucket adaptive floors -> excess (0..1) ---
-                let mut excess = [0.0f32; NUM_BUCKETS];
-                for i in 0..NUM_BUCKETS {
-                    let bdb = 10.0 * (hist[i] + 1e-12).log10();
-                    let floor = &mut state.bucket_floors[i];
-                    let k = if bdb < *floor { 0.3 } else { k_up };
-                    *floor = (*floor + (bdb - *floor) * k).max(-100.0);
-                    excess[i] = ((bdb - *floor - gate_db) / 25.0).clamp(0.0, 1.0).powf(gamma);
-                }
-                // Circular smoothing merges adjacent buckets into one lobe.
-                let mut smoothed = [0.0f32; NUM_BUCKETS];
-                for i in 0..NUM_BUCKETS {
-                    let prev = excess[(i + NUM_BUCKETS - 1) % NUM_BUCKETS];
-                    let next = excess[(i + 1) % NUM_BUCKETS];
-                    smoothed[i] = 0.25 * prev + 0.5 * excess[i] + 0.25 * next;
-                }
-
-                // --- ambient rejection: subtract the diffuse spatial mean ---
-                // Ambience lights up many directions at once; a real source is
-                // a localized spike above that spread.
-                let spatial_mean = smoothed.iter().sum::<f32>() / NUM_BUCKETS as f32;
-                let ambient_cut = ambient * spatial_mean * 1.6;
-                for v in smoothed.iter_mut() {
-                    *v = (*v - ambient_cut).max(0.0);
-                }
-                let peak_gate = 0.06 + ambient * 0.18;
-
-                // --- peak picking: local maxima, strongest first ---
-                let mut peaks: Vec<(usize, f32)> = (0..NUM_BUCKETS)
-                    .filter(|&i| {
-                        let prev = smoothed[(i + NUM_BUCKETS - 1) % NUM_BUCKETS];
-                        let next = smoothed[(i + 1) % NUM_BUCKETS];
-                        smoothed[i] > peak_gate && smoothed[i] >= prev && smoothed[i] >= next
-                    })
-                    .map(|i| (i, smoothed[i]))
-                    .collect();
-                peaks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-                let mut chosen: Vec<(f32, f32, f32)> = Vec::new(); // angle, strength, confidence
-                for (idx, peak_val) in peaks {
-                    if chosen.len() >= MAX_TRACKS {
-                        break;
-                    }
-                    let center = idx as f32 * BUCKET_DEG + BUCKET_DEG / 2.0;
-                    if chosen
-                        .iter()
-                        .any(|(a, _, _)| angular_distance(*a, center) < 30.0)
-                    {
-                        continue;
-                    }
-                    // Refine angle: circular weighted mean over +/-2 buckets.
+            // --- angular energy histogram from per-bin directions ---
+            let mut hist = [0.0f32; NUM_BUCKETS];
+            for bin in lo_bin..=hi_bin {
+                let (angle, energy) = if let Some(map) = &adjusted {
                     let mut x = 0.0f32;
                     let mut y = 0.0f32;
-                    let mut region = 0.0f32;
-                    for off in -2i32..=2 {
-                        let j = (idx as i32 + off).rem_euclid(NUM_BUCKETS as i32) as usize;
-                        let a = (j as f32 * BUCKET_DEG + BUCKET_DEG / 2.0).to_radians();
-                        x += smoothed[j] * a.sin();
-                        y += smoothed[j] * a.cos();
-                        region += smoothed[j];
-                    }
-                    let angle = x.atan2(y).to_degrees();
-                    // Sharper lobes -> higher confidence; stereo is capped
-                    // because front/back is unknowable from two channels.
-                    let sharpness = peak_val / (region / 5.0 + 1e-6);
-                    let mut confidence = (0.2 + (sharpness - 1.0) * 0.25).clamp(0.15, 0.95);
-                    if !surround {
-                        confidence = confidence.min(0.6);
-                    }
-                    chosen.push((angle, peak_val, confidence));
-                }
-
-                // --- track matching for temporal smoothness ---
-                for t in state.tracks.iter_mut() {
-                    t.fresh = false;
-                    t.age += 1;
-                }
-                let mut matched = vec![false; state.tracks.len()];
-                for (angle, mut strength, confidence) in chosen {
-                    // Self filter: your own gunshots/footsteps render dead
-                    // ahead at near-max loudness; attenuate that signature.
-                    if self_filter > 0.0
-                        && strength > 0.8
-                        && angular_distance(angle, 0.0) < 30.0
-                    {
-                        strength *= 1.0 - self_filter * 0.85;
-                    }
-                    let best = state
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, t)| {
-                            !matched[*i] && angular_distance(t.angle_deg(), angle) < 35.0
-                        })
-                        .min_by(|(_, a), (_, b)| {
-                            angular_distance(a.angle_deg(), angle)
-                                .partial_cmp(&angular_distance(b.angle_deg(), angle))
-                                .unwrap()
-                        })
-                        .map(|(i, _)| i);
-                    let r = angle.to_radians();
-                    match best {
-                        Some(i) => {
-                            let t = &mut state.tracks[i];
-                            t.dir_x += (r.sin() - t.dir_x) * 0.4;
-                            t.dir_y += (r.cos() - t.dir_y) * 0.4;
-                            // Piano-key envelope: attack instantly on a hit,
-                            // then fade like a released key. Sustained green
-                            // sources hold longer (scaled by faint boost).
-                            if strength > t.strength {
-                                // Re-onset: a sharp hit on an existing track
-                                // (repeated drum beat, next footstep) counts
-                                // as a fresh distinct sound again.
-                                if strength > t.strength * 1.6 && strength > 0.1 {
-                                    t.fresh = true;
-                                }
-                                t.strength = strength;
-                            } else {
-                                let sustained = t.age > 20;
-                                let decay = if sustained { 0.97 + faint * 0.015 } else { 0.92 };
-                                t.strength *= decay;
-                            }
-                            t.confidence += (confidence - t.confidence) * 0.3;
-                            matched[i] = true;
-                        }
-                        None => {
-                            if state.tracks.len() < MAX_TRACKS {
-                                state.tracks.push(Track {
-                                    id: next_track_id,
-                                    dir_x: r.sin(),
-                                    dir_y: r.cos(),
-                                    strength,
-                                    confidence,
-                                    fresh: true,
-                                    age: 0,
-                                });
-                                next_track_id = next_track_id.wrapping_add(1).max(1);
-                                matched.push(true);
-                            }
+                    let mut used = 0.0f32;
+                    for (ch, entry) in map.iter().enumerate() {
+                        if let Some((d, w)) = entry {
+                            let e = spectra[ch][bin] * w;
+                            let r = d.to_radians();
+                            x += e * r.sin();
+                            y += e * r.cos();
+                            used += e;
                         }
                     }
+                    if used < 1e-12 {
+                        continue;
+                    }
+                    (x.atan2(y).to_degrees(), used)
+                } else {
+                    let l = spectra[0][bin];
+                    let r = spectra[1][bin];
+                    let e = l + r;
+                    if e < 1e-12 {
+                        continue;
+                    }
+                    let pan = ((r - l) / e).clamp(-1.0, 1.0);
+                    (pan * 90.0, e)
+                };
+                hist[bucket_of(angle)] += energy * vote_w[bin];
+            }
+
+            // --- per-bucket adaptive floors -> excess (0..1) ---
+            let mut excess = [0.0f32; NUM_BUCKETS];
+            for i in 0..NUM_BUCKETS {
+                let bdb = 10.0 * (hist[i] + 1e-12).log10();
+                adapt_floor(&mut state.bucket_floors[i], bdb);
+                excess[i] = ((bdb - state.bucket_floors[i] - band_gate) / 25.0)
+                    .clamp(0.0, 1.0)
+                    .powf(gamma);
+            }
+            // Circular smoothing merges adjacent buckets into one lobe.
+            let mut smoothed = [0.0f32; NUM_BUCKETS];
+            for i in 0..NUM_BUCKETS {
+                let prev = excess[(i + NUM_BUCKETS - 1) % NUM_BUCKETS];
+                let next = excess[(i + 1) % NUM_BUCKETS];
+                smoothed[i] = 0.25 * prev + 0.5 * excess[i] + 0.25 * next;
+            }
+
+            // --- ambient rejection: subtract the diffuse spatial mean ---
+            // Ambience lights up many directions at once; a real source is
+            // a localized spike above that spread.
+            let spatial_mean = smoothed.iter().sum::<f32>() / NUM_BUCKETS as f32;
+            let ambient_cut = ambient * spatial_mean * 1.6;
+            for v in smoothed.iter_mut() {
+                *v = (*v - ambient_cut).max(0.0);
+            }
+            let peak_gate = 0.06 + ambient * 0.18;
+
+            // --- peak picking: local maxima, strongest first ---
+            let mut peaks: Vec<(usize, f32)> = (0..NUM_BUCKETS)
+                .filter(|&i| {
+                    let prev = smoothed[(i + NUM_BUCKETS - 1) % NUM_BUCKETS];
+                    let next = smoothed[(i + 1) % NUM_BUCKETS];
+                    smoothed[i] > peak_gate && smoothed[i] >= prev && smoothed[i] >= next
+                })
+                .map(|i| (i, smoothed[i]))
+                .collect();
+            // total_cmp: NaN-safe. partial_cmp().unwrap() would panic and kill
+            // the analyzer thread silently.
+            peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let mut chosen: Vec<(f32, f32, f32)> = Vec::new(); // angle, strength, confidence
+            for (idx, peak_val) in peaks {
+                if chosen.len() >= MAX_TRACKS {
+                    break;
                 }
-                for (i, t) in state.tracks.iter_mut().enumerate() {
-                    if i < matched.len() && !matched[i] {
-                        // Reverb-style fade-out rather than an abrupt cut.
-                        t.strength *= 0.90;
+                let center = idx as f32 * BUCKET_DEG + BUCKET_DEG / 2.0;
+                if chosen
+                    .iter()
+                    .any(|(a, _, _)| angular_distance(*a, center) < 30.0)
+                {
+                    continue;
+                }
+                // Refine angle: circular weighted mean over +/-2 buckets.
+                let mut x = 0.0f32;
+                let mut y = 0.0f32;
+                let mut region = 0.0f32;
+                for off in -2i32..=2 {
+                    let j = (idx as i32 + off).rem_euclid(NUM_BUCKETS as i32) as usize;
+                    let a = (j as f32 * BUCKET_DEG + BUCKET_DEG / 2.0).to_radians();
+                    x += smoothed[j] * a.sin();
+                    y += smoothed[j] * a.cos();
+                    region += smoothed[j];
+                }
+                let angle = x.atan2(y).to_degrees();
+                // Sharper lobes -> higher confidence; stereo is capped
+                // because front/back is unknowable from two channels.
+                let sharpness = peak_val / (region / 5.0 + 1e-6);
+                let mut confidence = (0.2 + (sharpness - 1.0) * 0.25).clamp(0.15, 0.95);
+                if !surround {
+                    confidence = confidence.min(0.6);
+                }
+                chosen.push((angle, peak_val, confidence));
+            }
+
+            // --- track matching for temporal smoothness ---
+            for t in state.tracks.iter_mut() {
+                t.fresh = false;
+                t.age += 1;
+            }
+            let mut matched = vec![false; state.tracks.len()];
+            for (angle, mut strength, confidence) in chosen {
+                // Self filter: your own gunshots/footsteps render dead ahead at
+                // near-max loudness. Narrower and gentler than before so a
+                // genuine frontal contact isn't erased along with them.
+                if self_filter > 0.0 && strength > 0.75 && angular_distance(angle, 0.0) < 25.0 {
+                    strength *= 1.0 - self_filter * 0.8;
+                }
+                let best = state
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| !matched[*i] && angular_distance(t.angle_deg(), angle) < 35.0)
+                    .min_by(|(_, a), (_, b)| {
+                        angular_distance(a.angle_deg(), angle)
+                            .total_cmp(&angular_distance(b.angle_deg(), angle))
+                    })
+                    .map(|(i, _)| i);
+                let r = angle.to_radians();
+                match best {
+                    Some(i) => {
+                        let t = &mut state.tracks[i];
+                        t.dir_x += (r.sin() - t.dir_x) * 0.4;
+                        t.dir_y += (r.cos() - t.dir_y) * 0.4;
+                        // Piano-key envelope: attack instantly on a hit, then
+                        // fade like a released key. Sustained green sources
+                        // hold longer (scaled by faint boost).
+                        if strength > t.strength {
+                            // Re-onset: a sharp hit on an existing track
+                            // (repeated drum beat, next footstep) counts as a
+                            // fresh distinct sound again.
+                            if strength > t.strength * 1.6 && strength > 0.1 {
+                                t.fresh = true;
+                            }
+                            t.strength = strength;
+                        } else {
+                            let sustained = t.age > 20;
+                            let decay = if sustained { 0.97 + faint * 0.015 } else { 0.92 };
+                            t.strength *= decay;
+                        }
+                        t.confidence += (confidence - t.confidence) * 0.3;
+                        matched[i] = true;
+                    }
+                    None => {
+                        if state.tracks.len() < MAX_TRACKS {
+                            state.tracks.push(Track {
+                                id: next_track_id,
+                                dir_x: r.sin(),
+                                dir_y: r.cos(),
+                                strength,
+                                confidence,
+                                fresh: true,
+                                age: 0,
+                            });
+                            next_track_id = next_track_id.wrapping_add(1).max(1);
+                            matched.push(true);
+                        }
                     }
                 }
-                state.tracks.retain(|t| t.strength > 0.03);
-
-                for t in &state.tracks {
-                    overall = overall.max(t.strength);
-                    // Green channel: sustained, faint, directional sound —
-                    // ambience-adjacent signals distinct from the transient
-                    // taps (band colors). Faint boost widens its net.
-                    let subtle = t.age > 20
-                        && t.strength > 0.05
-                        && t.strength < (0.35 + 0.35 * faint)
-                        && t.confidence > 0.3;
-                    pulses.push(Pulse {
-                        id: t.id,
-                        angle: Some(t.angle_deg()),
-                        strength: t.strength,
-                        band: name,
-                        confidence: t.confidence,
-                        onset: t.fresh && t.strength > 0.1,
-                        subtle,
-                    });
+            }
+            for (i, t) in state.tracks.iter_mut().enumerate() {
+                if i < matched.len() && !matched[i] {
+                    // Reverb-style fade-out rather than an abrupt cut.
+                    t.strength *= 0.90;
                 }
+            }
+            state.tracks.retain(|t| t.strength > 0.03);
+
+            for t in &state.tracks {
+                // Green channel: sustained, faint, directional sound —
+                // ambience-adjacent signals distinct from the transient taps
+                // (band colors). Faint boost widens its net.
+                let subtle = t.age > 20
+                    && t.strength > 0.05
+                    && t.strength < (0.35 + 0.35 * faint)
+                    && t.confidence > 0.3;
+                pulses.push(Pulse {
+                    id: t.id,
+                    angle: Some(t.angle_deg()),
+                    strength: t.strength,
+                    band: name,
+                    confidence: t.confidence,
+                    onset: t.fresh && t.strength > 0.1,
+                    subtle,
+                });
             }
         }
 
         // --- cross-band spill suppression ---
         // A single source's harmonics leak into neighboring bands AT THE SAME
         // ANGLE. A band only displays a source when it is genuinely distinct
-        // there: if another band has a co-located source that is
-        // overwhelmingly stronger, this one is treated as spill and dropped.
-        // Green (sustained ambient) pulses are exempt — they are a separate
-        // semantic layer and already render translucent.
+        // there: if another band has a co-located source that is overwhelmingly
+        // stronger, this one is treated as spill and dropped. Muted bands are
+        // excluded as veto sources — muting a band must never hide sources in
+        // the bands you can still see. Green (sustained ambient) pulses are
+        // exempt; they are a separate semantic layer and render translucent.
+        let band_index = |b: &str| match b {
+            "low" => 0usize,
+            "mid" => 1,
+            _ => 2,
+        };
         let mut keep = vec![true; pulses.len()];
         for i in 0..pulses.len() {
             if pulses[i].subtle {
@@ -635,41 +756,59 @@ pub fn run(
                 if i == j || pulses[j].band == pulses[i].band {
                     continue;
                 }
+                if band_muted[band_index(pulses[j].band)] {
+                    continue;
+                }
                 let Some(aj) = pulses[j].angle else { continue };
-                if angular_distance(ai, aj) < 20.0
-                    && pulses[j].strength > 2.2 * pulses[i].strength
-                {
+                if angular_distance(ai, aj) < 20.0 && pulses[j].strength > 2.2 * pulses[i].strength {
                     keep[i] = false;
                     break;
                 }
             }
         }
         let mut keep_iter = keep.iter();
-        pulses.retain(|_| *keep_iter.next().unwrap());
+        pulses.retain(|_| *keep_iter.next().unwrap_or(&true));
+        // Muted bands emit nothing at all (the frontend no longer has to
+        // filter, and `overall` below stays honest).
+        pulses.retain(|p| !band_muted[band_index(p.band)]);
 
-        // Rear alert: a FAINT new source appeared behind you. Loud rear
-        // sounds are excluded on purpose — the user can hear those; it's the
-        // quiet ones that need the flash.
-        let rear_alert = pulses.iter().any(|p| {
-            p.onset
-                && p.strength > 0.05
-                && p.strength < 0.45
-                && p.angle
-                    .map(|a| angular_distance(a, 180.0) < 60.0)
-                    .unwrap_or(false)
-        });
+        // Center-dot level reflects only what is actually on screen.
+        let mut overall = 0.0f32;
+        for p in &pulses {
+            overall = overall.max(p.strength);
+        }
+
+        // Rear alert: a FAINT new source appeared behind you. Loud rear sounds
+        // are excluded on purpose — the user can hear those; it's the quiet
+        // ones that need the flash. Only meaningful with surround: stereo
+        // cannot resolve front from back at all.
+        let rear_alert = surround
+            && pulses.iter().any(|p| {
+                p.onset
+                    && p.strength > 0.05
+                    && p.strength < 0.45
+                    && p.angle
+                        .map(|a| angular_distance(a, 180.0) < 60.0)
+                        .unwrap_or(false)
+            });
 
         // --- optional session log (JSONL) for offline tuning ---
         if session_log {
             if log_writer.is_none() {
                 if let Ok(dir) = app.path().app_config_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
                     let stamp = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let path = dir.join(format!("session-{stamp}.jsonl"));
+                    let path = if log_part == 0 {
+                        dir.join(format!("session-{stamp}.jsonl"))
+                    } else {
+                        dir.join(format!("session-{stamp}-{log_part}.jsonl"))
+                    };
                     if let Ok(f) = File::create(&path) {
                         log_writer = Some(BufWriter::new(f));
+                        log_lines = 0;
                     }
                 }
             }
@@ -677,18 +816,29 @@ pub fn run(
                 if !pulses.is_empty() {
                     let line = serde_json::json!({
                         "t": log_epoch.elapsed().as_millis() as u64,
-                        "comms": is_comms,
+                        "rate": sample_rate,
+                        "ch": channels,
+                        "in": input_db,
+                        "center": center_smoothed,
                         "pulses": pulses,
                     });
                     let _ = writeln!(w, "{line}");
+                    log_lines += 1;
                 }
                 log_frames += 1;
                 if log_frames % 120 == 0 {
                     let _ = w.flush();
                 }
+                // Roll over instead of growing without bound.
+                if log_lines >= MAX_LOG_LINES {
+                    let _ = w.flush();
+                    log_writer = None;
+                    log_part += 1;
+                }
             }
         } else if let Some(mut w) = log_writer.take() {
             let _ = w.flush();
+            log_part = 0;
         }
 
         let _ = app.emit(
@@ -696,10 +846,15 @@ pub fn run(
             AudioFrame {
                 pulses,
                 overall,
-                center: if is_comms { overall } else { 0.0 },
+                center: if comms_filter { center_smoothed } else { 0.0 },
                 rear_alert,
                 channels: channels as u16,
                 surround,
+                input_level,
+                input_db,
+                sample_rate,
+                fft_size: fft_size as u32,
+                band_levels,
             },
         );
     }

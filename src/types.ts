@@ -2,61 +2,66 @@ export type Band = "low" | "mid" | "high";
 
 /** One directional sound event coming from the analyzer (60 Hz). */
 export interface Pulse {
-  /** Stable id of the tracked source, for movement trails. 0 = untracked. */
+  /** Stable id of the tracked source. 0 = untracked. */
   id: number;
   /** Compass degrees: 0 = front/N, 90 = right/E. Null when direction is unknown (mono). */
   angle: number | null;
   /** 0..1 energy above the adaptive noise floor. */
   strength: number;
   band: Band;
-  /** 0..1 — how trustworthy the angle is. Low confidence renders a wide wedge. */
+  /** 0..1 — how trustworthy the angle is. */
   confidence: number;
-  /** True on the frame where this band crossed the threshold (transient). */
+  /** True on the frame this source (re-)attacked — drives falling circles. */
   onset: boolean;
-  /** Subtle-but-distinct directional sound (e.g. quiet footsteps above
-   *  ambience) — the radar's highest-value signal, highlighted in green. */
+  /** Sustained faint directional sound (ambience-adjacent), drawn in green. */
   subtle: boolean;
 }
 
 export interface AudioFrame {
   pulses: Pulse[];
   overall: number;
-  /** 0..1 — non-directional (voice/comms) energy shown as a center glow. */
+  /** 0..1 — non-positional (voice/music) energy shown as a center glow. */
   center: number;
-  /** A confident new source just appeared in the rear 120-degree sector. */
+  /** A faint new source just appeared in the rear 120-degree sector. */
   rearAlert: boolean;
   channels: number;
   surround: boolean;
+  /** 0..1 capture level (−90..0 dBFS) — proves audio is reaching the app. */
+  inputLevel: number;
+  inputDb: number;
+  sampleRate: number;
+  fftSize: number;
+  bandLevels: [number, number, number];
 }
 
-export type PaletteName = "default" | "colorblind";
+export type PaletteName = "default" | "colorblind" | "custom";
 export type ThemeName = "dark" | "light";
+export type DisplayMode = "wedges" | "circles";
 
 export interface Settings {
   device: string | null;
+  /** 0..1 — lowers the detection gate in dB (not an input gain). */
   sensitivity: number;
-  /** 0..1 — how strongly rear surround channels are pushed toward the back of the radar. */
+  /** 0..1 — pushes rear surround channels further behind you (surround only). */
   rearBias: number;
-  /** Route mono center-panned audio (voice chat like Discord) to a center glow instead of wedges. */
+  /** Route non-positional (centered/correlated) audio to the center dot. */
   commsFilter: boolean;
-  /** Per-band gain multipliers (0.5..3). Boost low/mid for footsteps and vehicles. */
+  /** Per-band weighting 0.5..3, applied as a gate offset in dB. */
   lowGain: number;
   midGain: number;
   highGain: number;
-  /** 0..1 — lifts faint sounds and lets sustained loud sounds fade out of the radar. */
+  /** 0..1 — widens the green channel and makes those sources hold longer. */
   faintBoost: number;
-  /** 0.3..1.5 — multiplier on needle line thickness. */
-  arcWidth: number;
-  /** 0..1 — suppresses diffuse ambient sound spread across many directions. */
+  /** 0..1 — suppresses diffuse sound spread across many directions. */
   ambientFilter: number;
   /** 0..1 — attenuates your own sounds (front-centered and near-max loudness). */
   selfFilter: number;
-  /** Red flash from center to rim when a faint source appears behind you. */
+  /** 0..1 — wedge width, mapped to 1°..30°. */
+  arcWidth: number;
+  /** Red flash when a faint source appears behind you (surround only). */
   rearAlert: boolean;
-  /** "wedges" = directional bars; "circles" = falling dots on distinct sounds
-   *  (like a falling-key piano), opacity = intensity. */
-  displayMode: "wedges" | "circles";
-  /** Write per-frame pulse data to a JSONL file in the config folder for tuning. */
+  displayMode: DisplayMode;
+  /** Write per-frame pulse data to a JSONL file in the config folder. */
   sessionLog: boolean;
   lowMuted: boolean;
   midMuted: boolean;
@@ -65,24 +70,29 @@ export interface Settings {
   opacity: number;
   alwaysOnTop: boolean;
   clickThrough: boolean;
+  startWithWindows: boolean;
   theme: ThemeName;
   highContrast: boolean;
   palette: PaletteName;
+  colorLow: string;
+  colorMid: string;
+  colorHigh: string;
+  colorSmart: string;
   uiScale: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   device: null,
-  sensitivity: 0.25,
+  sensitivity: 0.5,
   rearBias: 0.5,
   commsFilter: true,
   lowGain: 1,
   midGain: 1,
   highGain: 1,
-  faintBoost: 0.7,
-  arcWidth: 0.7,
-  ambientFilter: 0.6,
-  selfFilter: 0.5,
+  faintBoost: 0.5,
+  ambientFilter: 0.5,
+  selfFilter: 0.4,
+  arcWidth: 0.5,
   rearAlert: true,
   displayMode: "wedges",
   sessionLog: false,
@@ -93,14 +103,63 @@ export const DEFAULT_SETTINGS: Settings = {
   opacity: 1,
   alwaysOnTop: true,
   clickThrough: false,
+  startWithWindows: false,
   theme: "dark",
   highContrast: false,
   palette: "default",
+  colorLow: "#ff8c42",
+  colorMid: "#ffd166",
+  colorHigh: "#4cc9f0",
+  colorSmart: "#3dd68c",
   uiScale: 1,
 };
 
-export const PALETTES: Record<PaletteName, Record<Band, string>> = {
-  default: { low: "#ff8c42", mid: "#ffd166", high: "#4cc9f0" },
-  // Okabe–Ito colors, distinguishable under the common color-vision deficiencies.
-  colorblind: { low: "#e69f00", mid: "#f0e442", high: "#56b4e9" },
+/** Wedge angle in degrees for a given arcWidth setting (1°..30°). */
+export const WEDGE_MIN_DEG = 1;
+export const WEDGE_MAX_DEG = 30;
+export function wedgeDegrees(arcWidth: number): number {
+  return WEDGE_MIN_DEG + (WEDGE_MAX_DEG - WEDGE_MIN_DEG) * Math.max(0, Math.min(1, arcWidth));
+}
+
+export interface RadarColors {
+  low: string;
+  mid: string;
+  high: string;
+  /** Green "smart" channel: sustained faint directional sound. */
+  smart: string;
+  /** Rear-alert ring + the forward chevron. */
+  alert: string;
+}
+
+const BUILT_IN: Record<"default" | "colorblind", RadarColors> = {
+  default: {
+    low: "#ff8c42",
+    mid: "#ffd166",
+    high: "#4cc9f0",
+    smart: "#3dd68c",
+    alert: "#ff2b2b",
+  },
+  // Okabe–Ito. The smart channel moves off green entirely: green vs orange /
+  // yellow is the classic deuteranopia confusion, and this is an accessibility
+  // tool — reddish-purple stays distinct from every other mark here.
+  colorblind: {
+    low: "#e69f00",
+    mid: "#f0e442",
+    high: "#56b4e9",
+    smart: "#cc79a7",
+    alert: "#d55e00",
+  },
 };
+
+export function paletteFor(s: Settings): RadarColors {
+  if (s.palette === "custom") {
+    return {
+      low: s.colorLow,
+      mid: s.colorMid,
+      high: s.colorHigh,
+      smart: s.colorSmart,
+      alert: BUILT_IN.default.alert,
+    };
+  }
+  return BUILT_IN[s.palette] ?? BUILT_IN.default;
+}

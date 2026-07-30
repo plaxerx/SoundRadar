@@ -1,96 +1,147 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { Settings } from "../types";
+import { Section, Slider, Toggle } from "./Controls";
+import type { AudioStatus } from "../hooks/useAudioFrames";
+import { wedgeDegrees, type Settings } from "../types";
 
 interface Props {
   settings: Settings;
+  status: AudioStatus;
   onChange: (s: Settings) => void;
+  onReplace: (s: Settings) => void;
   onClose: () => void;
 }
 
-const HELP: [string, string][] = [
-  [
-    "Sensitivity boost",
-    "Input gain to offset a low Windows volume slider. 0% = calibrated for full volume; if you play at 10–20 volume, try 60–80%.",
-  ],
-  [
-    "Faint boost (green)",
-    "Strengthens the green channel: sustained, faint, directional sounds (ambience-adjacent). Higher = more sounds qualify as green and they hold longer.",
-  ],
-  [
-    "Low/Mid/High gain",
-    "Per-band weight. Low = rumble/vehicles (orange), Mid = footstep body/voices (yellow), High = cracks/reloads (blue).",
-  ],
-  [
-    "Ambient filter",
-    "Suppresses diffuse sound that comes from many directions at once (wind, rain, music bleed). Localized sounds survive.",
-  ],
-  [
-    "Self filter",
-    "Attenuates your own gunshots/footsteps: sounds that are dead ahead AND near-max loudness.",
-  ],
-  [
-    "Rear emphasis",
-    "Pushes rear surround channels further behind you on the display so rear cues read as rear.",
-  ],
-  ["Wedge width", "Maximum wedge angle (capped at 5°). Lower = thinner needles."],
-  [
-    "Voice chat to center",
-    "Mono/symmetric audio (Discord voice, centered music) lights the center dot instead of painting wedges.",
-  ],
-  ["Rear alert", "Red center-to-rim flash when a FAINT new sound appears behind you. Loud rear sounds don't flash."],
-  [
-    "Falling circles mode",
-    "Distinct sounds (gunshots, drum hits, footsteps) drop as circles from the rim toward you, like a falling-key piano. Circle opacity = intensity. Green ambient layer stays as translucent wedges.",
-  ],
-  ["Session logging", "Writes per-frame pulse data (JSONL) to the config folder for offline tuning."],
-  ["Band chips (bottom of radar)", "Click a colored dot to mute/unmute that band."],
-  ["Hotkeys", "Ctrl+Alt+S toggles click-through. Ctrl+Alt+1/2/3 loads presets."],
-];
+type SectionName = "detect" | "display" | "window" | "presets" | "advanced";
 
-export default function SettingsPanel({ settings, onChange, onClose }: Props) {
+export default function SettingsPanel({
+  settings,
+  status,
+  onChange,
+  onReplace,
+  onClose,
+}: Props) {
   const [devices, setDevices] = useState<string[]>([]);
-  const [showHelp, setShowHelp] = useState(false);
+  const [presets, setPresets] = useState<(string | null)[]>([null, null, null]);
+  const [presetName, setPresetName] = useState("");
+  const [toast, setToast] = useState<string | null>(null);
+  const [open, setOpen] = useState<SectionName | null>("detect");
+
+  const refreshPresets = () =>
+    invoke<(string | null)[]>("list_presets")
+      .then(setPresets)
+      .catch(() => setPresets([null, null, null]));
 
   useEffect(() => {
     invoke<string[]>("list_audio_devices")
       .then(setDevices)
       .catch(() => setDevices([]));
+    refreshPresets();
   }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const id = window.setTimeout(() => setToast(null), 2200);
+    return () => window.clearTimeout(id);
+  }, [toast]);
 
   const set = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     onChange({ ...settings, [key]: value });
+
+  const toggleSection = (name: SectionName) =>
+    setOpen((cur) => (cur === name ? null : name));
+
+  const savePreset = (slot: number) =>
+    invoke("save_preset", { slot, name: presetName })
+      .then(() => {
+        setPresetName("");
+        refreshPresets();
+        setToast(`Saved to slot ${slot + 1}`);
+      })
+      .catch((e) => setToast(String(e)));
+
+  const loadPreset = (slot: number) =>
+    invoke<Settings>("load_preset", { slot })
+      .then((s) => {
+        onReplace(s);
+        setToast(`Loaded ${presets[slot] ?? `slot ${slot + 1}`}`);
+      })
+      .catch((e) => setToast(String(e)));
+
+  const resetAll = () =>
+    invoke<Settings>("reset_settings")
+      .then((s) => {
+        onReplace(s);
+        setToast("Tuning reset to defaults");
+      })
+      .catch((e) => setToast(String(e)));
+
+  // --- capture status line ---
+  const silent = status.silentMs > 3000;
+  const chLabel = !status.receiving
+    ? "no capture"
+    : status.channels === 0
+      ? "starting…"
+      : status.surround
+        ? `${status.channels}.0 surround`
+        : status.channels === 2
+          ? "stereo"
+          : `${status.channels} ch`;
+  const rateLabel = status.sampleRate ? `${(status.sampleRate / 1000).toFixed(1)} kHz` : "—";
+  const statusClass = !status.receiving ? "bad" : silent ? "warn" : "good";
 
   return (
     <div className="settings-panel">
       <div className="settings-header">
         <span>SETTINGS</span>
         <span>
-          <button
-            className="icon-btn"
-            onClick={() => setShowHelp((v) => !v)}
-            aria-label="What do these sliders do?"
-          >
-            ?
-          </button>{" "}
           <button className="icon-btn" onClick={onClose} aria-label="Close settings">
             ✕
           </button>
         </span>
       </div>
 
-      {showHelp && (
-        <div className="help-panel">
-          {HELP.map(([term, desc]) => (
-            <p key={term}>
-              <b>{term}</b> — {desc}
-            </p>
+      {/* Always visible: proves whether audio is actually reaching the app. */}
+      <div className={`status-card status-${statusClass}`}>
+        <div className="status-row">
+          <span className="status-dot" />
+          <b>
+            {!status.receiving
+              ? "No capture"
+              : silent
+                ? "Silent"
+                : "Receiving audio"}
+          </b>
+          <span className="status-meta">
+            {chLabel} · {rateLabel}
+          </span>
+        </div>
+        <div className="meter" title={`${status.inputDb.toFixed(1)} dBFS`}>
+          <div className="meter-fill" style={{ width: `${status.inputLevel * 100}%` }} />
+        </div>
+        <div className="band-meters">
+          {(["low", "mid", "high"] as const).map((b, i) => (
+            <div key={b} className={`band-meter band-${b}`}>
+              <div
+                className="band-meter-fill"
+                style={{ width: `${Math.min(1, status.bandLevels[i]) * 100}%` }}
+              />
+            </div>
           ))}
         </div>
-      )}
+        {!status.surround && status.receiving && status.channels === 2 && (
+          <p className="hint">
+            Stereo output carries no front/back information — the rear half of
+            the radar is shaded and rear alerts are unavailable. Set Windows to
+            5.1 or 7.1 for rear detection.
+          </p>
+        )}
+      </div>
 
       <label className="field">
-        <span>Audio device</span>
+        <div className="field-head">
+          <span>Audio device</span>
+        </div>
         <select
           value={settings.device ?? ""}
           onChange={(e) => set("device", e.target.value === "" ? null : e.target.value)}
@@ -104,264 +155,276 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
         </select>
       </label>
 
-      <label className="field">
-        <span>Sensitivity boost — {Math.round(settings.sensitivity * 100)}%</span>
-        <input
-          type="range"
+      <Section title="Detection" open={open === "detect"} onToggle={() => toggleSection("detect")}>
+        <Slider
+          label="Sensitivity"
+          value={settings.sensitivity}
           min={0}
           max={1}
           step={0.01}
-          value={settings.sensitivity}
-          onChange={(e) => set("sensitivity", Number(e.target.value))}
+          percent
+          hint="Lowers the detection threshold. Higher = fainter sounds appear (and more clutter)."
+          onChange={(v) => set("sensitivity", v)}
         />
-      </label>
-
-      <label className="field">
-        <span>Faint boost (green) — {Math.round(settings.faintBoost * 100)}%</span>
-        <input
-          type="range"
-          min={0}
-          max={1}
-          step={0.05}
-          value={settings.faintBoost}
-          onChange={(e) => set("faintBoost", Number(e.target.value))}
-        />
-      </label>
-
-      <label className="field">
-        <span>Low band gain (footsteps, vehicles) — {Math.round(settings.lowGain * 100)}%</span>
-        <input
-          type="range"
-          min={0.5}
-          max={3}
-          step={0.1}
-          value={settings.lowGain}
-          onChange={(e) => set("lowGain", Number(e.target.value))}
-        />
-      </label>
-
-      <label className="field">
-        <span>Mid band gain — {Math.round(settings.midGain * 100)}%</span>
-        <input
-          type="range"
-          min={0.5}
-          max={3}
-          step={0.1}
-          value={settings.midGain}
-          onChange={(e) => set("midGain", Number(e.target.value))}
-        />
-      </label>
-
-      <label className="field">
-        <span>High band gain — {Math.round(settings.highGain * 100)}%</span>
-        <input
-          type="range"
-          min={0.5}
-          max={3}
-          step={0.1}
-          value={settings.highGain}
-          onChange={(e) => set("highGain", Number(e.target.value))}
-        />
-      </label>
-
-      <label className="toggle">
-        <input
-          type="checkbox"
-          checked={settings.commsFilter}
-          onChange={(e) => set("commsFilter", e.target.checked)}
-        />
-        <span>Voice chat to center glow (Discord etc.)</span>
-      </label>
-
-      <label className="toggle">
-        <input
-          type="checkbox"
-          checked={settings.rearAlert}
-          onChange={(e) => set("rearAlert", e.target.checked)}
-        />
-        <span>Rear alert flash — faint rear sounds (premium)</span>
-      </label>
-
-      <label className="toggle">
-        <input
-          type="checkbox"
-          checked={settings.displayMode === "circles"}
-          onChange={(e) => set("displayMode", e.target.checked ? "circles" : "wedges")}
-        />
-        <span>Falling circles mode (instead of directional bars)</span>
-      </label>
-
-      <label className="toggle">
-        <input
-          type="checkbox"
-          checked={settings.sessionLog}
-          onChange={(e) => set("sessionLog", e.target.checked)}
-        />
-        <span>Session logging (JSONL for tuning)</span>
-      </label>
-
-      <div className="field">
-        <span>Presets — load with Ctrl+Alt+1/2/3</span>
-        <div className="preset-row">
-          {[1, 2, 3].map((n) => (
-            <button
-              key={n}
-              className="preset-btn"
-              onClick={() => invoke("load_preset", { slot: n - 1 }).catch(console.error)}
-            >
-              Load {n}
-            </button>
-          ))}
-        </div>
-        <div className="preset-row">
-          {[1, 2, 3].map((n) => (
-            <button
-              key={n}
-              className="preset-btn"
-              onClick={() => invoke("save_preset", { slot: n - 1 }).catch(console.error)}
-            >
-              Save {n}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <label className="field">
-        <span>Ambient filter — {Math.round(settings.ambientFilter * 100)}%</span>
-        <input
-          type="range"
-          min={0}
-          max={1}
-          step={0.05}
+        <Slider
+          label="Ambient filter"
           value={settings.ambientFilter}
-          onChange={(e) => set("ambientFilter", Number(e.target.value))}
-        />
-      </label>
-
-      <label className="field">
-        <span>Self filter (own shots/steps) — {Math.round(settings.selfFilter * 100)}%</span>
-        <input
-          type="range"
           min={0}
           max={1}
           step={0.05}
+          percent
+          hint="Suppresses sound spread across many directions at once (wind, rain, music bleed)."
+          onChange={(v) => set("ambientFilter", v)}
+        />
+        <Slider
+          label="Self filter"
           value={settings.selfFilter}
-          onChange={(e) => set("selfFilter", Number(e.target.value))}
-        />
-      </label>
-
-      <label className="field">
-        <span>Wedge width — {Math.round(settings.arcWidth * 100)}%</span>
-        <input
-          type="range"
-          min={0.3}
-          max={1.5}
-          step={0.05}
-          value={settings.arcWidth}
-          onChange={(e) => set("arcWidth", Number(e.target.value))}
-        />
-      </label>
-
-      <label className="field">
-        <span>Rear emphasis — {Math.round(settings.rearBias * 100)}%</span>
-        <input
-          type="range"
           min={0}
           max={1}
           step={0.05}
-          value={settings.rearBias}
-          onChange={(e) => set("rearBias", Number(e.target.value))}
+          percent
+          hint="Attenuates your own shots/steps: dead ahead AND near-max loudness. High values can also dim a close frontal enemy."
+          onChange={(v) => set("selfFilter", v)}
         />
-      </label>
+        <Slider
+          label="Green channel width"
+          value={settings.faintBoost}
+          min={0}
+          max={1}
+          step={0.05}
+          percent
+          hint="How readily sustained faint directional sound qualifies as the green ambient layer, and how long it holds."
+          onChange={(v) => set("faintBoost", v)}
+        />
+        <Slider
+          label="Low band (rumble, vehicles)"
+          value={settings.lowGain}
+          min={0.5}
+          max={3}
+          step={0.1}
+          percent
+          onChange={(v) => set("lowGain", v)}
+        />
+        <Slider
+          label="Mid band (voices, footstep body)"
+          value={settings.midGain}
+          min={0.5}
+          max={3}
+          step={0.1}
+          percent
+          onChange={(v) => set("midGain", v)}
+        />
+        <Slider
+          label="High band (cracks, reloads)"
+          value={settings.highGain}
+          min={0.5}
+          max={3}
+          step={0.1}
+          percent
+          hint="Band weighting shifts each band's threshold. 300% ≈ 9.5 dB more sensitive."
+          onChange={(v) => set("highGain", v)}
+        />
+      </Section>
 
-      <label className="field">
-        <span>Radar size — {settings.radarSize}px</span>
-        <input
-          type="range"
+      <Section title="Display" open={open === "display"} onToggle={() => toggleSection("display")}>
+        <Toggle
+          label="Falling circles (instead of wedges)"
+          checked={settings.displayMode === "circles"}
+          hint="Distinct sounds drop from the rim toward you, like a falling-key piano."
+          onChange={(v) => set("displayMode", v ? "circles" : "wedges")}
+        />
+        <Slider
+          label={`Mark size — ${wedgeDegrees(settings.arcWidth).toFixed(0)}° wedge`}
+          value={settings.arcWidth}
+          min={0}
+          max={1}
+          step={0.01}
+          percent
+          hint="Wedge angle from 1° to 30° (also scales falling circles)."
+          onChange={(v) => set("arcWidth", v)}
+        />
+        <Toggle
+          label="High contrast"
+          checked={settings.highContrast}
+          onChange={(v) => set("highContrast", v)}
+        />
+        <Toggle
+          label="Light theme"
+          checked={settings.theme === "light"}
+          onChange={(v) => set("theme", v ? "light" : "dark")}
+        />
+        <div className="field">
+          <div className="field-head">
+            <label htmlFor="palette">Colour palette</label>
+          </div>
+          <select
+            id="palette"
+            value={settings.palette}
+            onChange={(e) => set("palette", e.target.value as Settings["palette"])}
+          >
+            <option value="default">Default</option>
+            <option value="colorblind">Colour-blind friendly (Okabe–Ito)</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+        {settings.palette === "custom" && (
+          <div className="color-row">
+            {(
+              [
+                ["colorLow", "Low"],
+                ["colorMid", "Mid"],
+                ["colorHigh", "High"],
+                ["colorSmart", "Green"],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key} className="color-pick">
+                <input
+                  type="color"
+                  value={settings[key]}
+                  onChange={(e) => set(key, e.target.value)}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+        )}
+      </Section>
+
+      <Section title="Window" open={open === "window"} onToggle={() => toggleSection("window")}>
+        <Slider
+          label="Radar size"
+          value={settings.radarSize}
           min={240}
           max={640}
           step={10}
-          value={settings.radarSize}
-          onChange={(e) => set("radarSize", Number(e.target.value))}
+          unit="px"
+          onChange={(v) => set("radarSize", Math.round(v))}
         />
-      </label>
-
-      <label className="field">
-        <span>Opacity — {Math.round(settings.opacity * 100)}%</span>
-        <input
-          type="range"
+        <Slider
+          label="Opacity"
+          value={settings.opacity}
           min={0.2}
           max={1}
           step={0.05}
-          value={settings.opacity}
-          onChange={(e) => set("opacity", Number(e.target.value))}
+          percent
+          onChange={(v) => set("opacity", v)}
         />
-      </label>
-
-      <label className="field">
-        <span>UI scale — {Math.round(settings.uiScale * 100)}%</span>
-        <input
-          type="range"
+        <Slider
+          label="UI scale"
+          value={settings.uiScale}
           min={0.75}
           max={1.5}
           step={0.05}
-          value={settings.uiScale}
-          onChange={(e) => set("uiScale", Number(e.target.value))}
+          percent
+          onChange={(v) => set("uiScale", v)}
         />
-      </label>
-
-      <label className="toggle">
-        <input
-          type="checkbox"
+        <Toggle
+          label="Always on top"
           checked={settings.alwaysOnTop}
-          onChange={(e) => set("alwaysOnTop", e.target.checked)}
+          onChange={(v) => set("alwaysOnTop", v)}
         />
-        <span>Always on top</span>
-      </label>
-
-      <label className="toggle">
-        <input
-          type="checkbox"
+        <Toggle
+          label="Click-through"
           checked={settings.clickThrough}
-          onChange={(e) => set("clickThrough", e.target.checked)}
+          hint="Mouse passes through the radar. Ctrl+Alt+S toggles it back."
+          onChange={(v) => set("clickThrough", v)}
         />
-        <span>Click-through (Ctrl+Alt+S to toggle back)</span>
-      </label>
+        <Toggle
+          label="Start with Windows"
+          checked={settings.startWithWindows}
+          onChange={(v) => set("startWithWindows", v)}
+        />
+      </Section>
 
-      <label className="toggle">
+      <Section title="Presets" open={open === "presets"} onToggle={() => toggleSection("presets")}>
+        <p className="hint">
+          Presets store tuning only — your window size, theme and opacity stay
+          put. Load any slot with Ctrl+Alt+1/2/3, even mid-game.
+        </p>
         <input
-          type="checkbox"
-          checked={settings.highContrast}
-          onChange={(e) => set("highContrast", e.target.checked)}
+          className="text-input"
+          type="text"
+          placeholder="Name for the next save (e.g. Sneak)"
+          value={presetName}
+          onChange={(e) => setPresetName(e.target.value)}
         />
-        <span>High contrast</span>
-      </label>
+        {[0, 1, 2].map((slot) => (
+          <div key={slot} className="preset-row">
+            <span className="preset-name">
+              {slot + 1}. {presets[slot] ?? <i>empty</i>}
+            </span>
+            <button className="preset-btn" onClick={() => savePreset(slot)}>
+              Save
+            </button>
+            <button
+              className="preset-btn"
+              disabled={!presets[slot]}
+              onClick={() => loadPreset(slot)}
+            >
+              Load
+            </button>
+          </div>
+        ))}
+      </Section>
 
-      <label className="toggle">
-        <input
-          type="checkbox"
-          checked={settings.palette === "colorblind"}
-          onChange={(e) => set("palette", e.target.checked ? "colorblind" : "default")}
+      <Section
+        title="Advanced"
+        open={open === "advanced"}
+        onToggle={() => toggleSection("advanced")}
+      >
+        <Toggle
+          label="Route voice chat / music to centre"
+          checked={settings.commsFilter}
+          hint="Centred, highly-correlated audio (Discord, game music) lights the centre dot instead of painting wedges. Now applied per frequency, so a panned footstep still shows through music."
+          onChange={(v) => set("commsFilter", v)}
         />
-        <span>Color-blind friendly palette</span>
-      </label>
+        <Toggle
+          label="Rear alert flash"
+          checked={settings.rearAlert}
+          disabled={!status.surround}
+          hint={
+            status.surround
+              ? "Flashes when a FAINT new sound appears behind you. Loud rear sounds don't flash."
+              : "Requires surround output — stereo cannot resolve front from back."
+          }
+          onChange={(v) => set("rearAlert", v)}
+        />
+        <Slider
+          label="Rear emphasis"
+          value={settings.rearBias}
+          min={0}
+          max={1}
+          step={0.05}
+          percent
+          disabled={!status.surround}
+          hint="Pushes rear surround channels further behind you so rear cues read as rear."
+          onChange={(v) => set("rearBias", v)}
+        />
+        <Toggle
+          label="Session logging"
+          checked={settings.sessionLog}
+          hint="Writes per-frame data (JSONL) for offline tuning. Rolls over automatically."
+          onChange={(v) => set("sessionLog", v)}
+        />
+        <div className="preset-row">
+          <button className="preset-btn" onClick={() => invoke("open_config_dir")}>
+            Open data folder
+          </button>
+          <button className="preset-btn danger" onClick={resetAll}>
+            Reset tuning
+          </button>
+        </div>
+      </Section>
 
-      <label className="toggle">
-        <input
-          type="checkbox"
-          checked={settings.theme === "light"}
-          onChange={(e) => set("theme", e.target.checked ? "light" : "dark")}
-        />
-        <span>Light theme</span>
-      </label>
+      {toast && <div className="toast">{toast}</div>}
 
       <p className="disclaimer">
         SoundScout is an accessibility tool for deaf and hard-of-hearing
         players. It visualizes your system's audio output only and is not
-        intended to provide a competitive advantage. Some online games'
-        terms of service may prohibit third-party tools; use with such games
-        is at your own risk, and SoundScout's authors accept no liability for
-        bans, suspensions, or other penalties that may result.
+        intended to provide a competitive advantage. Some online games' terms of
+        service may prohibit third-party tools; use with such games is at your
+        own risk, and SoundScout's authors accept no liability for bans,
+        suspensions, or other penalties that may result.
       </p>
     </div>
   );

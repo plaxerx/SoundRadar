@@ -1,16 +1,18 @@
 import { useEffect, useRef } from "react";
 import type { RadarState } from "../hooks/useAudioFrames";
-import { PALETTES, type Settings } from "../types";
+import { paletteFor, wedgeDegrees, type Settings } from "../types";
 
 const FADE_MS = 300;
 /** Fall duration of a circle from rim to center in "circles" mode. */
 const DROP_MS = 700;
-/** Highlight color for subtle-but-distinct directional sounds. */
-const SMART_COLOR = "#3dd68c";
 
 interface Props {
   state: React.MutableRefObject<RadarState>;
   settings: Settings;
+  /** Capture is silent or not arriving — draw the diagnostic warning. */
+  noAudio: boolean;
+  /** No capture frames at all (device gone / analyzer stopped). */
+  notReceiving: boolean;
 }
 
 /** Compass degrees (0 = N, clockwise) -> canvas radians. */
@@ -18,10 +20,12 @@ function toCanvasAngle(deg: number): number {
   return ((deg - 90) * Math.PI) / 180;
 }
 
-export default function Radar({ state, settings }: Props) {
+export default function Radar({ state, settings, noAudio, notReceiving }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const flagsRef = useRef({ noAudio, notReceiving });
+  flagsRef.current = { noAudio, notReceiving };
   // Smoothed display value for the voice/comms center glow.
   const centerGlow = useRef(0);
 
@@ -35,7 +39,7 @@ export default function Radar({ state, settings }: Props) {
       const s = settingsRef.current;
       const dark = s.theme === "dark";
       const hc = s.highContrast;
-      const colors = PALETTES[s.palette];
+      const colors = paletteFor(s);
 
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
@@ -51,6 +55,7 @@ export default function Radar({ state, settings }: Props) {
       const cy = h / 2;
       const R = (Math.min(w, h) / 2) * 0.88;
       const now = performance.now();
+      const radarState = state.current;
 
       // --- background disc ---
       const bg = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
@@ -65,6 +70,21 @@ export default function Radar({ state, settings }: Props) {
       ctx.arc(cx, cy, R, 0, Math.PI * 2);
       ctx.fillStyle = bg;
       ctx.fill();
+
+      // --- stereo: the rear half is not merely empty, it is unknowable ---
+      // Two channels carry no front/back information at all, so sounds can only
+      // ever be placed across the front 180°. Shading the rear says so rather
+      // than letting it read as "nothing behind you".
+      if (!radarState.surround) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(cx - R, cy);
+        ctx.arc(cx, cy, R, 0, Math.PI);
+        ctx.closePath();
+        ctx.fillStyle = dark ? "rgba(0, 0, 0, 0.32)" : "rgba(90, 100, 90, 0.16)";
+        ctx.fill();
+        ctx.restore();
+      }
 
       // --- grid ---
       const grid = dark
@@ -84,31 +104,25 @@ export default function Radar({ state, settings }: Props) {
       ctx.lineTo(cx, cy + R);
       ctx.stroke();
 
-      // --- direction chevrons (this is a first-person view, not a compass) ---
+      // --- direction chevrons (first-person view, not a compass) ---
       const chevColor = dark
         ? `rgba(190, 215, 190, ${hc ? 1 : 0.7})`
         : `rgba(40, 55, 40, ${hc ? 1 : 0.75})`;
-      const upColor = hc ? "#ff6b6b" : "#e03131";
       const lr = R * 0.93;
       const cs = Math.max(5, R * 0.055);
-      drawChevron(ctx, cx, cy - lr, "up", cs, upColor, hc);
+      drawChevron(ctx, cx, cy - lr, "up", cs, colors.alert, hc);
       drawChevron(ctx, cx, cy + lr, "down", cs, chevColor, hc);
       drawChevron(ctx, cx - lr, cy, "left", cs, chevColor, hc);
       drawChevron(ctx, cx + lr, cy, "right", cs, chevColor, hc);
 
-      const radarState = state.current;
-      const isMuted = (band: string) =>
-        (band === "low" && s.lowMuted) ||
-        (band === "mid" && s.midMuted) ||
-        (band === "high" && s.highMuted);
-
-      // --- directional needles (multiple simultaneous sources per band) ---
+      // --- directional wedges (multiple simultaneous sources per band) ---
+      // Muted bands are already dropped by the analyzer, so everything that
+      // arrives here is meant to be drawn.
       const age = now - radarState.updatedAt;
       if (radarState.updatedAt !== 0 && age <= FADE_MS) {
         const fade = 1 - age / FADE_MS;
-        const arcScale = s.arcWidth;
+        const half = ((Math.PI / 180) * wedgeDegrees(s.arcWidth)) / 2;
         for (const p of radarState.pulses) {
-          if (isMuted(p.band)) continue;
           // In circles mode, transient sounds render as falling drops below;
           // only the green (sustained ambient) layer keeps its wedge.
           if (s.displayMode === "circles" && !p.subtle) continue;
@@ -117,11 +131,9 @@ export default function Radar({ state, settings }: Props) {
           if (p.subtle) alpha = Math.min(alpha, 0.75);
           if (alpha < 0.02) continue;
 
-          // Subtle directional sounds (quiet footsteps above ambience) are
-          // the highest-value signal: highlight them in green.
-          const color = p.subtle ? SMART_COLOR : colors[p.band];
-          if (p.angle === null || p.confidence < 0.05) {
-            // Direction unknown: soft omnidirectional glow ring.
+          const color = p.subtle ? colors.smart : colors[p.band];
+          if (p.angle === null) {
+            // Mono source: direction genuinely unknown, show a ring.
             ctx.beginPath();
             ctx.arc(cx, cy, R * 0.55, 0, Math.PI * 2);
             ctx.strokeStyle = hexWithAlpha(color, alpha * 0.35);
@@ -130,10 +142,7 @@ export default function Radar({ state, settings }: Props) {
             continue;
           }
 
-          // Thin solid pie wedge (max 5 degrees total) from center to rim.
-          // No confidence display — the user does their own error handling.
           const a = toCanvasAngle(p.angle);
-          const half = ((Math.PI / 180) * Math.min(5, 5 * arcScale)) / 2;
           ctx.save();
           ctx.shadowColor = hexWithAlpha(color, alpha * 0.8);
           ctx.shadowBlur = hc ? 3 : 6;
@@ -151,7 +160,6 @@ export default function Radar({ state, settings }: Props) {
       //     like a falling-key piano. Opacity = intensity. ---
       if (s.displayMode === "circles") {
         for (const d of radarState.drops) {
-          if (isMuted(d.band)) continue;
           const t = (now - d.born) / DROP_MS;
           if (t >= 1) continue;
           const a = toCanvasAngle(d.angle);
@@ -160,7 +168,8 @@ export default function Radar({ state, settings }: Props) {
           const py = cy + Math.sin(a) * dist;
           const loud = Math.min(1, d.strength);
           const alpha = loud * (1 - t * t);
-          const dotR = R * (0.014 + 0.03 * loud);
+          // Circle size follows the same width control as wedges.
+          const dotR = R * (0.01 + 0.05 * s.arcWidth) * (0.45 + 0.55 * loud);
           ctx.save();
           ctx.shadowColor = hexWithAlpha(colors[d.band], alpha * 0.8);
           ctx.shadowBlur = hc ? 3 : 7;
@@ -172,20 +181,20 @@ export default function Radar({ state, settings }: Props) {
         }
       }
 
-      // --- rear alert: bright red ring racing from center to rim (~180 ms) ---
+      // --- rear alert: ring racing from center to rim (~180 ms) ---
       if (s.rearAlert) {
         for (const born of radarState.rearFlashes) {
           const t = (now - born) / 180;
           if (t >= 1) continue;
           ctx.beginPath();
           ctx.arc(cx, cy, R * (0.08 + 0.92 * t), 0, Math.PI * 2);
-          ctx.strokeStyle = `rgba(255, 43, 43, ${(1 - t) * 0.95})`;
+          ctx.strokeStyle = hexWithAlpha(colors.alert, (1 - t) * 0.95);
           ctx.lineWidth = 2 + (1 - t) * 6;
           ctx.stroke();
         }
       }
 
-      // --- voice/comms center glow (non-directional sound, e.g. Discord) ---
+      // --- voice/comms center glow (non-positional sound) ---
       centerGlow.current += (radarState.center - centerGlow.current) * 0.25;
       if (centerGlow.current > 0.02) {
         const g = centerGlow.current;
@@ -208,6 +217,29 @@ export default function Radar({ state, settings }: Props) {
         ? `rgba(190, 220, 190, ${0.5 + level * 0.4})`
         : `rgba(40, 60, 40, ${0.6 + level * 0.4})`;
       ctx.fill();
+
+      // --- capture diagnostic ---
+      // A blank radar and a broken capture look identical, which is useless if
+      // you cannot hear whether anything is playing. This only appears when
+      // something is actually wrong.
+      const flags = flagsRef.current;
+      if (flags.noAudio || flags.notReceiving) {
+        const msg = flags.notReceiving ? "NO CAPTURE" : "NO AUDIO";
+        const sub = flags.notReceiving ? "check audio device" : "system is silent";
+        ctx.save();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const pulse = 0.55 + 0.25 * Math.sin(now / 400);
+        ctx.fillStyle = hexWithAlpha(colors.alert, pulse);
+        ctx.font = `700 ${Math.max(11, R * 0.13)}px "Segoe UI", sans-serif`;
+        ctx.fillText(msg, cx, cy - R * 0.3);
+        ctx.fillStyle = dark
+          ? `rgba(200, 215, 200, 0.75)`
+          : `rgba(40, 55, 40, 0.8)`;
+        ctx.font = `500 ${Math.max(9, R * 0.075)}px "Segoe UI", sans-serif`;
+        ctx.fillText(sub, cx, cy - R * 0.13);
+        ctx.restore();
+      }
     };
 
     raf = requestAnimationFrame(draw);
@@ -259,8 +291,16 @@ function drawChevron(
 
 function hexWithAlpha(hex: string, alpha: number): string {
   const a = Math.max(0, Math.min(1, alpha));
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
+  const h = hex.replace("#", "");
+  const full =
+    h.length === 3
+      ? h
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : h;
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
   return `rgba(${r}, ${g}, ${b}, ${a})`;
 }

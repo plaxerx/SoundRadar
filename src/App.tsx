@@ -4,17 +4,20 @@ import { listen } from "@tauri-apps/api/event";
 import Radar from "./radar/Radar";
 import SettingsPanel from "./settings/SettingsPanel";
 import { useAudioFrames } from "./hooks/useAudioFrames";
-import { DEFAULT_SETTINGS, PALETTES, type Band, type Settings } from "./types";
+import { DEFAULT_SETTINGS, paletteFor, type Band, type Settings } from "./types";
+import "./App.css";
 
 const BAND_MUTE_KEY = {
   low: "lowMuted",
   mid: "midMuted",
   high: "highMuted",
 } as const;
-import "./App.css";
+
+/** Silence longer than this raises the on-radar capture warning. */
+const NO_AUDIO_MS = 3000;
 
 export default function App() {
-  const radarState = useAudioFrames();
+  const { state: radarState, status } = useAudioFrames();
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [showSettings, setShowSettings] = useState(false);
   const loaded = useRef(false);
@@ -59,13 +62,28 @@ export default function App() {
     }
   }, []);
 
+  // Settings the backend already applied and persisted (presets, reset).
+  const replaceSettings = useCallback((s: Settings) => setSettings(s), []);
+
+  const colors = paletteFor(settings);
+  const noAudio = status.receiving && status.silentMs > NO_AUDIO_MS;
+
   return (
     <div
       className={`app theme-${settings.theme}`}
-      style={{ opacity: settings.opacity, fontSize: `${settings.uiScale}em` }}
+      style={{ fontSize: `${settings.uiScale}em` }}
       data-tauri-drag-region
     >
-      <Radar state={radarState} settings={settings} />
+      {/* Opacity applies to the radar only — the settings panel stays legible
+          even when the overlay is dialled down to 20%. */}
+      <div className="radar-layer" style={{ opacity: settings.opacity }}>
+        <Radar
+          state={radarState}
+          settings={settings}
+          noAudio={noAudio}
+          notReceiving={!status.receiving}
+        />
+      </div>
 
       {!settings.clickThrough && (
         <button
@@ -83,7 +101,7 @@ export default function App() {
             <button
               key={b}
               className={`chip ${settings[BAND_MUTE_KEY[b]] ? "chip-muted" : ""}`}
-              style={{ background: PALETTES[settings.palette][b] }}
+              style={{ background: colors[b] }}
               aria-label={`Toggle ${b} band`}
               title={`${b} band ${settings[BAND_MUTE_KEY[b]] ? "muted" : "on"}`}
               onClick={() =>
@@ -100,7 +118,9 @@ export default function App() {
       {showSettings && (
         <SettingsPanel
           settings={settings}
+          status={status}
           onChange={applySettings}
+          onReplace={replaceSettings}
           onClose={() => setShowSettings(false)}
         />
       )}
