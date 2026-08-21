@@ -474,3 +474,125 @@ input[type="range"] {
   outline: 2px solid #8fbf8f;
   outline-offset: 1px;
 }
+
+/* ---------------- header + session recording ---------------- */
+
+.header-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.rec-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.rec-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: rgba(24, 32, 24, 0.9);
+  color: #cfe3cf;
+  border: 1px solid rgba(140, 170, 140, 0.35);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.rec-btn:hover {
+  background: rgba(40, 55, 40, 0.95);
+}
+
+.theme-light .rec-btn {
+  background: #fff;
+  color: #26332a;
+  border-color: rgba(60, 80, 60, 0.4);
+}
+
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: rgba(140, 170, 140, 0.45);
+}
+
+.rec-btn.rec-on {
+  border-color: rgba(226, 92, 92, 0.75);
+  color: #f0b3b3;
+}
+
+.rec-btn.rec-on .rec-dot {
+  background: #e25c5c;
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.hint code {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 9.5px;
+  background: rgba(140, 170, 140, 0.14);
+  border-radius: 3px;
+  padding: 1px 3px;
+}
+
+/* Recording tell on the radar itself, so it is obvious the app is writing
+   to disk even when the settings panel is closed. */
+.rec-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  font-weight: 700;
+  color: #e78a8a;
+  pointer-events: none;
+}
+
+.rec-badge .rec-dot {
+  background: #e25c5c;
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+
+/* Always-visible escape hatch while click-through is active. The gear is
+   hidden in that mode, so the hotkey must be on screen or the window becomes
+   unreachable. */
+.ct-badge {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 8.5px;
+  letter-spacing: 0.14em;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 3px;
+  color: #cfe3cf;
+  background: rgba(12, 18, 12, 0.72);
+  border: 1px solid rgba(140, 170, 140, 0.4);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.theme-light .ct-badge {
+  color: #26332a;
+  background: rgba(240, 243, 238, 0.85);
+  border-color: rgba(60, 80, 60, 0.4);
+}

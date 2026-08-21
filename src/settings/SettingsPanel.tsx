@@ -31,7 +31,9 @@ export default function SettingsPanel({
   const [presets, setPresets] = useState<(string | null)[]>([null, null, null]);
   const [presetName, setPresetName] = useState("");
   const [toast, setToast] = useState<string | null>(null);
-  const [open, setOpen] = useState<SectionName | null>("detect");
+  const [open, setOpen] = useState<Set<SectionName>>(
+    () => new Set<SectionName>(["detect", "contacts"])
+  );
 
   const refreshPresets = () =>
     invoke<(string | null)[]>("list_presets")
@@ -55,7 +57,23 @@ export default function SettingsPanel({
     onChange({ ...settings, [key]: value });
 
   const toggleSection = (name: SectionName) =>
-    setOpen((cur) => (cur === name ? null : name));
+    setOpen((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(name)) next.add(name);
+      return next;
+    });
+
+  const ALL_SECTIONS: SectionName[] = [
+    "detect",
+    "contacts",
+    "display",
+    "window",
+    "presets",
+    "advanced",
+  ];
+  const allOpen = ALL_SECTIONS.every((n) => open.has(n));
+  const toggleAll = () =>
+    setOpen(allOpen ? new Set<SectionName>() : new Set(ALL_SECTIONS));
 
   const savePreset = (slot: number) =>
     invoke("save_preset", { slot, name: presetName })
@@ -100,7 +118,15 @@ export default function SettingsPanel({
     <div className="settings-panel">
       <div className="settings-header">
         <span>SETTINGS</span>
-        <span>
+        <span className="header-actions">
+          <button
+            className="icon-btn"
+            onClick={toggleAll}
+            aria-label={allOpen ? "Collapse all sections" : "Expand all sections"}
+            title={allOpen ? "Collapse all" : "Expand all"}
+          >
+            {allOpen ? "▴▴" : "▾▾"}
+          </button>
           <button className="icon-btn" onClick={onClose} aria-label="Close settings">
             ✕
           </button>
@@ -135,6 +161,30 @@ export default function SettingsPanel({
             </div>
           ))}
         </div>
+        <div className="rec-row">
+          <button
+            className={`rec-btn ${settings.sessionLog ? "rec-on" : ""}`}
+            onClick={() => set("sessionLog", !settings.sessionLog)}
+            title="Record this session's detections to a JSONL file for tuning"
+          >
+            <span className="rec-dot" />
+            {settings.sessionLog ? "Recording session" : "Record session"}
+          </button>
+          <button
+            className="preset-btn"
+            onClick={() => invoke("open_config_dir")}
+            title="Open the folder holding session logs and settings"
+          >
+            Data folder
+          </button>
+        </div>
+        {settings.sessionLog && (
+          <p className="hint">
+            Writing every detection to disk. Play normally, switch this off
+            afterwards, then run{" "}
+            <code>node tools/analyze-session.mjs &lt;log&gt;</code>.
+          </p>
+        )}
         {!status.surround && status.receiving && status.channels === 2 && (
           <p className="hint">
             Stereo output carries no front/back information — the rear half of
@@ -161,7 +211,7 @@ export default function SettingsPanel({
         </select>
       </label>
 
-      <Section title="Detection" open={open === "detect"} onToggle={() => toggleSection("detect")}>
+      <Section title="Detection" open={open.has("detect")} onToggle={() => toggleSection("detect")}>
         <Slider
           label="Sensitivity"
           value={settings.sensitivity}
@@ -234,7 +284,7 @@ export default function SettingsPanel({
 
       <Section
         title="Contacts &amp; guidance"
-        open={open === "contacts"}
+        open={open.has("contacts")}
         onToggle={() => toggleSection("contacts")}
       >
         <p className="hint">
@@ -276,7 +326,7 @@ export default function SettingsPanel({
         />
       </Section>
 
-      <Section title="Display" open={open === "display"} onToggle={() => toggleSection("display")}>
+      <Section title="Display" open={open.has("display")} onToggle={() => toggleSection("display")}>
         <Toggle
           label="Falling circles (instead of wedges)"
           checked={settings.displayMode === "circles"}
@@ -340,7 +390,7 @@ export default function SettingsPanel({
         )}
       </Section>
 
-      <Section title="Window" open={open === "window"} onToggle={() => toggleSection("window")}>
+      <Section title="Window" open={open.has("window")} onToggle={() => toggleSection("window")}>
         <Slider
           label="Radar size"
           value={settings.radarSize}
@@ -386,7 +436,7 @@ export default function SettingsPanel({
         />
       </Section>
 
-      <Section title="Presets" open={open === "presets"} onToggle={() => toggleSection("presets")}>
+      <Section title="Presets" open={open.has("presets")} onToggle={() => toggleSection("presets")}>
         <p className="hint">
           Presets store tuning only — your window size, theme and opacity stay
           put. Load any slot with Ctrl+Alt+1/2/3, even mid-game.
@@ -419,7 +469,7 @@ export default function SettingsPanel({
 
       <Section
         title="Advanced"
-        open={open === "advanced"}
+        open={open.has("advanced")}
         onToggle={() => toggleSection("advanced")}
       >
         <Toggle
@@ -450,16 +500,11 @@ export default function SettingsPanel({
           hint="Pushes rear surround channels further behind you so rear cues read as rear."
           onChange={(v) => set("rearBias", v)}
         />
-        <Toggle
-          label="Session logging"
-          checked={settings.sessionLog}
-          hint="Writes per-frame data (JSONL) for offline tuning. Rolls over automatically."
-          onChange={(v) => set("sessionLog", v)}
-        />
+        <p className="hint">
+          Session recording lives at the top of this panel, next to the capture
+          meter, so it is reachable without hunting for it.
+        </p>
         <div className="preset-row">
-          <button className="preset-btn" onClick={() => invoke("open_config_dir")}>
-            Open data folder
-          </button>
           <button className="preset-btn danger" onClick={resetAll}>
             Reset tuning
           </button>

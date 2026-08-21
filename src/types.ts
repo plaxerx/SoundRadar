@@ -77,7 +77,7 @@ export interface Settings {
   ambientFilter: number;
   /** 0..1 — attenuates your own sounds (front-centered and near-max loudness). */
   selfFilter: number;
-  /** 0..1 — wedge width, mapped to 1°..30°. */
+  /** 0..1 — wedge width, mapped to 1°..20°. */
   arcWidth: number;
   /** Red flash when a faint source appears behind you (surround only). */
   rearAlert: boolean;
@@ -118,15 +118,15 @@ export const DEFAULT_SETTINGS: Settings = {
   lowGain: 1,
   midGain: 1,
   highGain: 1,
-  faintBoost: 0.5,
-  ambientFilter: 0.5,
+  faintBoost: 0.35,
+  ambientFilter: 0.6,
   selfFilter: 0.4,
-  arcWidth: 0.5,
+  arcWidth: 0.28,
   rearAlert: true,
   displayMode: "wedges",
   contactHoldMs: 4000,
   bearingReadout: true,
-  transientFocus: 0.6,
+  transientFocus: 0.75,
   proximityRings: true,
   sessionLog: false,
   lowMuted: false,
@@ -147,9 +147,15 @@ export const DEFAULT_SETTINGS: Settings = {
   uiScale: 1,
 };
 
-/** Wedge angle in degrees for a given arcWidth setting (1°..30°). */
+/**
+ * Wedge angle in degrees for a given arcWidth setting (1°..20°).
+ *
+ * Capped at 20° — a fifth of the old ceiling — because a mark wider than that
+ * stops being a bearing and becomes a region. One physical sound should occupy
+ * roughly a 24th of the circle at most.
+ */
 export const WEDGE_MIN_DEG = 1;
-export const WEDGE_MAX_DEG = 30;
+export const WEDGE_MAX_DEG = 20;
 export function wedgeDegrees(arcWidth: number): number {
   return WEDGE_MIN_DEG + (WEDGE_MAX_DEG - WEDGE_MIN_DEG) * Math.max(0, Math.min(1, arcWidth));
 }

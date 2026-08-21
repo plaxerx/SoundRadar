@@ -71,7 +71,11 @@ const BANDS: [(&str, f32, f32); 3] = [
 /// against the mid band's ~48%, so without this it needs a much louder event
 /// to cross the same threshold — which is exactly backwards, since the crisp
 /// high-frequency transients are the most localisable cues we have.
-const BAND_GATE_TRIM: [f32; 3] = [0.0, 0.0, -4.0];
+/// The low trim targets distant gunfire specifically: air absorption leaves
+/// only sub-200 Hz energy at range, so those arrive quiet and would otherwise
+/// sit under the gate. Sustained rumble is not boosted with it, because the
+/// onset-flux weighting above already suppresses steady content.
+const BAND_GATE_TRIM: [f32; 3] = [-2.0, 0.0, -4.0];
 
 /// Probe ranges for the distance estimate. Air absorption strips high
 /// frequencies with distance, so an event rich in 2.6-9 kHz is near and one
@@ -81,8 +85,18 @@ const BAND_GATE_TRIM: [f32; 3] = [0.0, 0.0, -4.0];
 const NEAR_PROBE_HZ: (f32, f32) = (2600.0, 9000.0);
 const FAR_PROBE_HZ: (f32, f32) = (40.0, 200.0);
 /// 10-degree angular buckets around the full circle.
-const NUM_BUCKETS: usize = 36;
+const NUM_BUCKETS: usize = 72;
 const BUCKET_DEG: f32 = 360.0 / NUM_BUCKETS as f32;
+/// Pulses closer together than this are treated as one physical sound and are
+/// snapped onto a shared bearing. Without it each band estimates the same
+/// gunshot independently and paints a fan tens of degrees wide.
+const CONSENSUS_DEG: f32 = 30.0;
+/// A weak local maximum sitting this close to a much stronger one is treated
+/// as a shoulder of that source rather than a second sound. Deliberately
+/// range-limited: a genuinely faint source on a *different* bearing must still
+/// get its own track, which is the whole point of the per-direction floors.
+const SIDELOBE_DEG: f32 = 55.0;
+const SIDELOBE_RATIO: f32 = 0.5;
 /// Max simultaneous directional sources shown per band.
 const MAX_TRACKS: usize = 3;
 /// Target analysis window length. FFT size scales with the device sample rate
@@ -440,7 +454,12 @@ pub fn run(
             let p_now: f32 = spectra.iter().map(|s| s[i]).sum();
             let flux_norm = ((p_now - prev_power[i]).max(0.0)) / (p_now + 1e-12);
             prev_power[i] = p_now;
-            let mut w = 0.25 + 0.75 * flux_norm;
+            // Floor kept low so steady content (wind, engines, rain, music
+            // beds) contributes little to the direction histogram, while a
+            // sharp arrival still votes at full weight. This is the main lever
+            // against ambient clutter, and it also sharpens distant shots,
+            // whose onset is abrupt even when the sound is quiet.
+            let mut w = 0.15 + 0.85 * flux_norm;
 
             let mut center_score = 0.0f32;
             if use_coherence {
@@ -667,7 +686,7 @@ pub fn run(
             for i in 0..NUM_BUCKETS {
                 let prev = excess[(i + NUM_BUCKETS - 1) % NUM_BUCKETS];
                 let next = excess[(i + 1) % NUM_BUCKETS];
-                smoothed[i] = 0.25 * prev + 0.5 * excess[i] + 0.25 * next;
+                smoothed[i] = 0.18 * prev + 0.64 * excess[i] + 0.18 * next;
             }
 
             // --- ambient rejection: subtract the diffuse spatial mean ---
@@ -705,11 +724,25 @@ pub fn run(
                 {
                     continue;
                 }
-                // Refine angle: circular weighted mean over +/-2 buckets.
+                // Sidelobe rejection. `peaks` is sorted strongest-first, so
+                // anything already chosen is stronger than this candidate.
+                // A much weaker maximum just off a strong one is a shoulder of
+                // that source, and those spurious second tracks were the main
+                // remaining cause of a sound occupying a wide arc.
+                if chosen.iter().any(|(a, s, _)| {
+                    angular_distance(*a, center) < SIDELOBE_DEG
+                        && peak_val < SIDELOBE_RATIO * *s
+                }) {
+                    continue;
+                }
+                // Refine angle: circular weighted mean over the peak and its
+                // immediate neighbours only. A wider window drags the estimate
+                // toward the centroid of a large region and was a major source
+                // of angular smear.
                 let mut x = 0.0f32;
                 let mut y = 0.0f32;
                 let mut region = 0.0f32;
-                for off in -2i32..=2 {
+                for off in -1i32..=1 {
                     let j = (idx as i32 + off).rem_euclid(NUM_BUCKETS as i32) as usize;
                     let a = (j as f32 * BUCKET_DEG + BUCKET_DEG / 2.0).to_radians();
                     x += smoothed[j] * a.sin();
@@ -719,7 +752,9 @@ pub fn run(
                 let angle = x.atan2(y).to_degrees();
                 // Sharper lobes -> higher confidence; stereo is capped
                 // because front/back is unknowable from two channels.
-                let sharpness = peak_val / (region / 5.0 + 1e-6);
+                // Divisor tracks the refinement window width (3 buckets), so
+                // confidence stays calibrated if that window changes.
+                let sharpness = peak_val / (region / 3.0 + 1e-6);
                 let mut confidence = (0.2 + (sharpness - 1.0) * 0.25).clamp(0.15, 0.95);
                 if !surround {
                     confidence = confidence.min(0.6);
@@ -875,6 +910,58 @@ pub fn run(
         // Muted bands emit nothing at all (the frontend no longer has to
         // filter, and `overall` below stays honest).
         pulses.retain(|p| !band_muted[band_index(p.band)]);
+
+        // --- cross-band angle consensus ---
+        // One physical sound reaches several bands, and each band estimates its
+        // bearing independently, so a single gunshot used to paint a fan of
+        // wedges tens of degrees wide — most of the apparent angular error was
+        // this disagreement rather than the underlying estimate. Snap
+        // co-located pulses onto their shared, energy-weighted bearing: each
+        // band keeps its own colour (agreement between bands is useful
+        // corroboration) but they stack on one bearing instead of spreading.
+        {
+            let n = pulses.len();
+            let mut assigned = vec![false; n];
+            for i in 0..n {
+                if assigned[i] {
+                    continue;
+                }
+                let Some(ai) = pulses[i].angle else { continue };
+                let mut group = vec![i];
+                for j in (i + 1)..n {
+                    if assigned[j] {
+                        continue;
+                    }
+                    if let Some(aj) = pulses[j].angle {
+                        if angular_distance(ai, aj) < CONSENSUS_DEG {
+                            group.push(j);
+                        }
+                    }
+                }
+                for &k in &group {
+                    assigned[k] = true;
+                }
+                if group.len() < 2 {
+                    continue;
+                }
+                let mut x = 0.0f32;
+                let mut y = 0.0f32;
+                for &k in &group {
+                    // Weight by strength AND confidence: a band that localised
+                    // this sound sharply should pull the consensus its way.
+                    let w = pulses[k].strength.max(1e-6) * (0.3 + 0.7 * pulses[k].confidence);
+                    let r = pulses[k].angle.unwrap_or(0.0).to_radians();
+                    x += w * r.sin();
+                    y += w * r.cos();
+                }
+                if x.abs() + y.abs() > 1e-9 {
+                    let mean = x.atan2(y).to_degrees();
+                    for &k in &group {
+                        pulses[k].angle = Some(mean);
+                    }
+                }
+            }
+        }
 
         // Center-dot level reflects only what is actually on screen.
         let mut overall = 0.0f32;

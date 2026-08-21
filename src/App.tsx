@@ -85,6 +85,20 @@ export default function App() {
         />
       </div>
 
+      {settings.sessionLog && (
+        <div className="rec-badge" aria-label="Session recording in progress">
+          <span className="rec-dot" />
+          REC
+        </div>
+      )}
+
+      {/* Click-through hides the gear, so without this the only way back is a
+          hotkey you have to already know — which is how you get locked out of
+          your own settings. The way out is always on screen now. */}
+      {settings.clickThrough && (
+        <div className="ct-badge">CLICK-THROUGH · CTRL+ALT+S</div>
+      )}
+
       {!settings.clickThrough && (
         <button
           className="icon-btn gear"
