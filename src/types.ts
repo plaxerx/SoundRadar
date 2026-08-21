@@ -15,6 +15,27 @@ export interface Pulse {
   onset: boolean;
   /** Sustained faint directional sound (ambience-adjacent), drawn in green. */
   subtle: boolean;
+  /** 0 = only low frequencies survive (distant), 1 = highs present (close). */
+  proximity: number;
+  /** Sharp attack (step, shot, impact) rather than a sustained tone. */
+  transient: boolean;
+}
+
+/** Bearing in degrees (0 = front, clockwise) as a clock position. */
+export function clockBearing(deg: number): string {
+  const d = ((deg % 360) + 360) % 360;
+  const totalHalves = Math.round(d / 15) % 24; // 24 half-hour steps
+  const h = Math.floor(totalHalves / 2);
+  const half = totalHalves % 2 === 1;
+  const hour = h === 0 ? 12 : h;
+  return half ? `${hour}:30` : `${hour}:00`;
+}
+
+/** Coarse distance word from the HF/LF proximity estimate. */
+export function proximityLabel(p: number): string {
+  if (p > 0.55) return "close";
+  if (p > 0.28) return "mid";
+  return "far";
 }
 
 export interface AudioFrame {
@@ -61,6 +82,14 @@ export interface Settings {
   /** Red flash when a faint source appears behind you (surround only). */
   rearAlert: boolean;
   displayMode: DisplayMode;
+  /** ms a contact marker stays on the radar after its last hit (0 = off). */
+  contactHoldMs: number;
+  /** Show the clock ring and the bearing readout for the priority contact. */
+  bearingReadout: boolean;
+  /** 0..1 — dims sustained sources so impact-like events stand out. */
+  transientFocus: number;
+  /** Draw contacts closer to centre when they are acoustically near. */
+  proximityRings: boolean;
   /** Write per-frame pulse data to a JSONL file in the config folder. */
   sessionLog: boolean;
   lowMuted: boolean;
@@ -95,6 +124,10 @@ export const DEFAULT_SETTINGS: Settings = {
   arcWidth: 0.5,
   rearAlert: true,
   displayMode: "wedges",
+  contactHoldMs: 4000,
+  bearingReadout: true,
+  transientFocus: 0.6,
+  proximityRings: true,
   sessionLog: false,
   lowMuted: false,
   midMuted: false,

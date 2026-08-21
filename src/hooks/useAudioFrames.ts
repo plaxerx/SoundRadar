@@ -10,25 +10,42 @@ export interface Drop {
   born: number;
 }
 
+/**
+ * A directional event held on screen after the sound itself has decayed.
+ *
+ * A footstep is over in well under a second; if the mark dies with the sound
+ * you have to already be looking at the radar to catch it. Contacts persist so
+ * you can glance over *after* something happened and still be pointed at it.
+ */
+export interface Contact {
+  id: number;
+  /** Smoothed bearing, degrees, 0 = front, clockwise. */
+  angle: number;
+  band: Band;
+  /** Loudest hit seen for this contact. */
+  strength: number;
+  /** 0 = distant (low frequencies only), 1 = close. */
+  proximity: number;
+  confidence: number;
+  /** Number of hits merged into this contact — a repeating source. */
+  hits: number;
+  born: number;
+  lastHit: number;
+  /** Ranking used to pick the one the bearing readout points at. */
+  score: number;
+}
+
 export interface RadarState {
-  /** Latest analyzer frame's pulses (already smoothed/tracked by the backend). */
   pulses: Pulse[];
-  /** performance.now() when the last frame arrived. */
   updatedAt: number;
-  /** born-timestamps of rear-alert flashes. */
   rearFlashes: number[];
-  /** Falling circles (for the "circles" display mode). */
   drops: Drop[];
+  contacts: Contact[];
   overall: number;
   center: number;
   surround: boolean;
 }
 
-/**
- * Capture health, surfaced so a blank radar can be told apart from a broken
- * capture — the single most important diagnostic for a user who cannot hear
- * whether audio is playing.
- */
 export interface AudioStatus {
   inputLevel: number;
   inputDb: number;
@@ -37,9 +54,7 @@ export interface AudioStatus {
   channels: number;
   surround: boolean;
   bandLevels: [number, number, number];
-  /** ms since the capture last carried meaningful signal. */
   silentMs: number;
-  /** False until the first frame arrives (backend not running / no device). */
   receiving: boolean;
 }
 
@@ -57,8 +72,34 @@ const INITIAL_STATUS: AudioStatus = {
 
 /** Below this capture level we treat the input as silent. ≈ −80 dBFS. */
 const SILENCE_LEVEL = 0.11;
-/** Status is mirrored into React at this interval; frames stay at 60 Hz. */
 const STATUS_INTERVAL_MS = 200;
+/** Hits within this angle and window fold into one contact. */
+const MERGE_DEG = 22;
+const MERGE_MS = 1600;
+/** Hard ceiling; the renderer applies the user's shorter hold on top. */
+const CONTACT_MAX_MS = 10000;
+const MAX_CONTACTS = 12;
+
+function angularDistance(a: number, b: number): number {
+  const d = Math.abs(((a - b) % 360) + 360) % 360;
+  return d > 180 ? 360 - d : d;
+}
+
+/**
+ * Rank contacts for the bearing readout.
+ *
+ * Deliberately favours *quiet, repeating* sources: a loud nearby shot is
+ * already obvious, whereas a repeating faint contact is someone moving on you
+ * and is the thing worth being pointed at.
+ */
+function scoreContact(c: Contact, now: number): number {
+  const ageS = (now - c.lastHit) / 1000;
+  const recency = Math.exp(-ageS / 2.5);
+  const repetition = 1 + 0.6 * Math.min(c.hits, 5) / 5;
+  const trust = 0.6 + 0.4 * c.confidence;
+  const quietBonus = 1.35 - 0.5 * Math.min(1, c.strength);
+  return recency * repetition * trust * quietBonus;
+}
 
 export function useAudioFrames(): {
   state: React.MutableRefObject<RadarState>;
@@ -69,16 +110,17 @@ export function useAudioFrames(): {
     updatedAt: 0,
     rearFlashes: [],
     drops: [],
+    contacts: [],
     overall: 0,
     center: 0,
     surround: false,
   });
 
   const [status, setStatus] = useState<AudioStatus>(INITIAL_STATUS);
-  // Written on every frame, published to React on a timer.
   const latest = useRef<AudioStatus>(INITIAL_STATUS);
   const lastSound = useRef<number>(performance.now());
   const lastFrame = useRef<number>(0);
+  const nextContactId = useRef(1);
 
   useEffect(() => {
     const unlisten = listen<AudioFrame>("audio-frame", (event) => {
@@ -96,12 +138,51 @@ export function useAudioFrames(): {
       s.rearFlashes = s.rearFlashes.filter((t) => now - t < 300);
 
       for (const p of f.pulses) {
-        if (p.onset && p.angle !== null && p.strength > 0.08 && !p.subtle) {
-          s.drops.push({ angle: p.angle, band: p.band, strength: p.strength, born: now });
+        if (!p.onset || p.angle === null || p.strength <= 0.08 || p.subtle) continue;
+
+        s.drops.push({ angle: p.angle, band: p.band, strength: p.strength, born: now });
+
+        // Impact-like events become contacts; sustained tones do not, so a
+        // running engine never buries the step that matters.
+        if (!p.transient) continue;
+        const existing = s.contacts.find(
+          (c) =>
+            c.band === p.band &&
+            now - c.lastHit < MERGE_MS &&
+            angularDistance(c.angle, p.angle!) < MERGE_DEG
+        );
+        if (existing) {
+          existing.angle += (p.angle - existing.angle) * 0.35;
+          existing.strength = Math.max(existing.strength, p.strength);
+          existing.proximity += (p.proximity - existing.proximity) * 0.4;
+          existing.confidence = Math.max(existing.confidence, p.confidence);
+          existing.hits += 1;
+          existing.lastHit = now;
+        } else {
+          s.contacts.push({
+            id: nextContactId.current++,
+            angle: p.angle,
+            band: p.band,
+            strength: p.strength,
+            proximity: p.proximity,
+            confidence: p.confidence,
+            hits: 1,
+            born: now,
+            lastHit: now,
+            score: 0,
+          });
         }
       }
+
       s.drops = s.drops.filter((d) => now - d.born < 800);
       if (s.drops.length > 60) s.drops.splice(0, s.drops.length - 60);
+
+      s.contacts = s.contacts.filter((c) => now - c.lastHit < CONTACT_MAX_MS);
+      for (const c of s.contacts) c.score = scoreContact(c, now);
+      if (s.contacts.length > MAX_CONTACTS) {
+        s.contacts.sort((a, b) => b.score - a.score);
+        s.contacts.length = MAX_CONTACTS;
+      }
 
       if (f.inputLevel > SILENCE_LEVEL) lastSound.current = now;
       lastFrame.current = now;
@@ -125,7 +206,6 @@ export function useAudioFrames(): {
   useEffect(() => {
     const id = window.setInterval(() => {
       const now = performance.now();
-      // No frames at all means the analyzer thread isn't delivering.
       const stale = lastFrame.current === 0 || now - lastFrame.current > 1500;
       setStatus({
         ...latest.current,

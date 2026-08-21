@@ -28,6 +28,7 @@ const stats = {
   pulses: 0,
   onsets: 0,
   subtle: 0,
+  transient: 0,
   firstT: null,
   lastT: 0,
   rates: new Set(),
@@ -36,7 +37,17 @@ const stats = {
   perBand: Object.fromEntries(
     BANDS.map((b) => [
       b,
-      { pulses: 0, onsets: 0, subtle: 0, strength: 0, confidence: 0, rose: new Array(nBuckets).fill(0) },
+      {
+        pulses: 0,
+        onsets: 0,
+        subtle: 0,
+        transient: 0,
+        strength: 0,
+        confidence: 0,
+        proximity: 0,
+        proxN: 0,
+        rose: new Array(nBuckets).fill(0),
+      },
     ])
   ),
 };
@@ -78,6 +89,14 @@ for await (const line of rl) {
       stats.subtle++;
       b.subtle++;
     }
+    if (p.transient) {
+      stats.transient++;
+      b.transient++;
+    }
+    if (typeof p.proximity === "number") {
+      b.proximity += p.proximity;
+      b.proxN++;
+    }
     if (typeof p.angle === "number") {
       const idx = Math.min(nBuckets - 1, Math.floor(((p.angle % 360) + 360) % 360 / bucketDeg));
       b.rose[idx]++;
@@ -98,7 +117,10 @@ if (stats.inputDb.n) {
       `(min ${stats.inputDb.min.toFixed(1)}, peak ${stats.inputDb.max.toFixed(1)})`
   );
 }
-console.log(`Pulses          ${stats.pulses} total · ${stats.onsets} onsets · ${stats.subtle} green`);
+console.log(
+  `Pulses          ${stats.pulses} total · ${stats.onsets} onsets · ` +
+    `${stats.subtle} green · ${stats.transient} transient`
+);
 if (durationS > 0) {
   console.log(`Rate            ${(stats.onsets / durationS).toFixed(1)} onsets/s`);
 }
@@ -114,7 +136,9 @@ for (const b of BANDS) {
   console.log(
     `${b.padEnd(6)} ${String(d.pulses).padStart(7)} pulses  ${pct(d.pulses, stats.pulses).padStart(6)}  ` +
       `onsets ${String(d.onsets).padStart(5)}  green ${pct(d.subtle, d.pulses).padStart(6)}  ` +
-      `avg str ${(d.strength / d.pulses).toFixed(3)}  avg conf ${(d.confidence / d.pulses).toFixed(2)}`
+      `transient ${pct(d.transient, d.pulses).padStart(6)}  ` +
+      `avg str ${(d.strength / d.pulses).toFixed(3)}  conf ${(d.confidence / d.pulses).toFixed(2)}  ` +
+      `dist ${d.proxN ? (d.proximity / d.proxN).toFixed(2) : "—"}`
   );
 }
 

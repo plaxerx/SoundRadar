@@ -1,6 +1,12 @@
 import { useEffect, useRef } from "react";
 import type { RadarState } from "../hooks/useAudioFrames";
-import { paletteFor, wedgeDegrees, type Settings } from "../types";
+import {
+  clockBearing,
+  paletteFor,
+  proximityLabel,
+  wedgeDegrees,
+  type Settings,
+} from "../types";
 
 const FADE_MS = 300;
 /** Fall duration of a circle from rim to center in "circles" mode. */
@@ -9,9 +15,7 @@ const DROP_MS = 700;
 interface Props {
   state: React.MutableRefObject<RadarState>;
   settings: Settings;
-  /** Capture is silent or not arriving — draw the diagnostic warning. */
   noAudio: boolean;
-  /** No capture frames at all (device gone / analyzer stopped). */
   notReceiving: boolean;
 }
 
@@ -26,7 +30,6 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
   settingsRef.current = settings;
   const flagsRef = useRef({ noAudio, notReceiving });
   flagsRef.current = { noAudio, notReceiving };
-  // Smoothed display value for the voice/comms center glow.
   const centerGlow = useRef(0);
 
   useEffect(() => {
@@ -55,7 +58,7 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
       const cy = h / 2;
       const R = (Math.min(w, h) / 2) * 0.88;
       const now = performance.now();
-      const radarState = state.current;
+      const rs = state.current;
 
       // --- background disc ---
       const bg = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
@@ -71,11 +74,8 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
       ctx.fillStyle = bg;
       ctx.fill();
 
-      // --- stereo: the rear half is not merely empty, it is unknowable ---
-      // Two channels carry no front/back information at all, so sounds can only
-      // ever be placed across the front 180°. Shading the rear says so rather
-      // than letting it read as "nothing behind you".
-      if (!radarState.surround) {
+      // --- stereo: the rear half is unknowable, not merely empty ---
+      if (!rs.surround) {
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(cx - R, cy);
@@ -104,6 +104,38 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
       ctx.lineTo(cx, cy + R);
       ctx.stroke();
 
+      // --- clock ring: callouts are made in clock positions, so the radar
+      //     should be readable in the same units without mental conversion ---
+      if (s.bearingReadout) {
+        ctx.save();
+        ctx.strokeStyle = grid;
+        ctx.fillStyle = dark
+          ? `rgba(170, 195, 170, ${hc ? 0.95 : 0.55})`
+          : `rgba(50, 68, 50, ${hc ? 0.95 : 0.65})`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = `600 ${Math.max(7, R * 0.062)}px "Segoe UI", sans-serif`;
+        for (let hh = 0; hh < 12; hh++) {
+          const a = toCanvasAngle(hh * 30);
+          const major = hh % 3 === 0;
+          const r0 = R * (major ? 0.9 : 0.94);
+          ctx.lineWidth = major ? 1.6 : 1;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+          ctx.lineTo(cx + Math.cos(a) * R, cy + Math.sin(a) * R);
+          ctx.stroke();
+          if (major) {
+            const rl = R * 0.81;
+            ctx.fillText(
+              String(hh === 0 ? 12 : hh),
+              cx + Math.cos(a) * rl,
+              cy + Math.sin(a) * rl
+            );
+          }
+        }
+        ctx.restore();
+      }
+
       // --- direction chevrons (first-person view, not a compass) ---
       const chevColor = dark
         ? `rgba(190, 215, 190, ${hc ? 1 : 0.7})`
@@ -115,25 +147,22 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
       drawChevron(ctx, cx - lr, cy, "left", cs, chevColor, hc);
       drawChevron(ctx, cx + lr, cy, "right", cs, chevColor, hc);
 
-      // --- directional wedges (multiple simultaneous sources per band) ---
-      // Muted bands are already dropped by the analyzer, so everything that
-      // arrives here is meant to be drawn.
-      const age = now - radarState.updatedAt;
-      if (radarState.updatedAt !== 0 && age <= FADE_MS) {
+      // --- live wedges ---
+      const age = now - rs.updatedAt;
+      if (rs.updatedAt !== 0 && age <= FADE_MS) {
         const fade = 1 - age / FADE_MS;
         const half = ((Math.PI / 180) * wedgeDegrees(s.arcWidth)) / 2;
-        for (const p of radarState.pulses) {
-          // In circles mode, transient sounds render as falling drops below;
-          // only the green (sustained ambient) layer keeps its wedge.
+        for (const p of rs.pulses) {
           if (s.displayMode === "circles" && !p.subtle) continue;
           let alpha = Math.min(1, p.strength * (hc ? 1.4 : 1)) * fade;
-          // Green (ambient/sustained) channel stays translucent: 75% max.
           if (p.subtle) alpha = Math.min(alpha, 0.75);
+          // Transient focus: hold back sustained sources so impact-like events
+          // (steps, shots, doors) are the ones that read at a glance.
+          if (!p.transient && !p.subtle) alpha *= 1 - s.transientFocus * 0.7;
           if (alpha < 0.02) continue;
 
           const color = p.subtle ? colors.smart : colors[p.band];
           if (p.angle === null) {
-            // Mono source: direction genuinely unknown, show a ring.
             ctx.beginPath();
             ctx.arc(cx, cy, R * 0.55, 0, Math.PI * 2);
             ctx.strokeStyle = hexWithAlpha(color, alpha * 0.35);
@@ -156,34 +185,112 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
         }
       }
 
-      // --- falling circles: distinct sounds drop from rim toward center,
-      //     like a falling-key piano. Opacity = intensity. ---
+      // --- falling circles ---
       if (s.displayMode === "circles") {
-        for (const d of radarState.drops) {
+        for (const d of rs.drops) {
           const t = (now - d.born) / DROP_MS;
           if (t >= 1) continue;
           const a = toCanvasAngle(d.angle);
           const dist = R * (0.95 - 0.78 * t);
-          const px = cx + Math.cos(a) * dist;
-          const py = cy + Math.sin(a) * dist;
           const loud = Math.min(1, d.strength);
           const alpha = loud * (1 - t * t);
-          // Circle size follows the same width control as wedges.
           const dotR = R * (0.01 + 0.05 * s.arcWidth) * (0.45 + 0.55 * loud);
           ctx.save();
           ctx.shadowColor = hexWithAlpha(colors[d.band], alpha * 0.8);
           ctx.shadowBlur = hc ? 3 : 7;
           ctx.beginPath();
-          ctx.arc(px, py, dotR, 0, Math.PI * 2);
+          ctx.arc(cx + Math.cos(a) * dist, cy + Math.sin(a) * dist, dotR, 0, Math.PI * 2);
           ctx.fillStyle = hexWithAlpha(colors[d.band], alpha);
           ctx.fill();
           ctx.restore();
         }
       }
 
-      // --- rear alert: ring racing from center to rim (~180 ms) ---
+      // --- contacts: impact events held on screen after the sound decayed ---
+      let primary = null as (typeof rs.contacts)[number] | null;
+      if (s.contactHoldMs > 0) {
+        for (const c of rs.contacts) {
+          const held = now - c.lastHit;
+          if (held > s.contactHoldMs) continue;
+          if (!primary || c.score > primary.score) primary = c;
+
+          const fade = 1 - held / s.contactHoldMs;
+          const a = toCanvasAngle(c.angle);
+          // Radius carries distance: acoustically near sources sit closer to
+          // you, far ones sit out at the rim.
+          const rr = s.proximityRings
+            ? R * (0.92 - 0.5 * Math.min(1, Math.max(0, c.proximity)))
+            : R * 0.88;
+          const px = cx + Math.cos(a) * rr;
+          const py = cy + Math.sin(a) * rr;
+          const color = colors[c.band];
+          const alpha = Math.min(1, 0.35 + 0.65 * fade);
+
+          ctx.save();
+          // Radial stub so the eye is led outward along the bearing.
+          ctx.strokeStyle = hexWithAlpha(color, alpha * 0.5);
+          ctx.lineWidth = hc ? 2 : 1.3;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a) * (rr - R * 0.07), cy + Math.sin(a) * (rr - R * 0.07));
+          ctx.lineTo(cx + Math.cos(a) * (rr + R * 0.05), cy + Math.sin(a) * (rr + R * 0.05));
+          ctx.stroke();
+
+          const dotR = R * 0.02 * (1 + 0.5 * Math.min(1, c.strength));
+          ctx.shadowColor = hexWithAlpha(color, alpha);
+          ctx.shadowBlur = hc ? 2 : 6;
+          ctx.beginPath();
+          ctx.arc(px, py, dotR, 0, Math.PI * 2);
+          ctx.fillStyle = hexWithAlpha(color, alpha);
+          ctx.fill();
+          ctx.restore();
+
+          // Repeat count: a source that keeps hitting is someone moving.
+          if (c.hits > 1) {
+            ctx.save();
+            ctx.fillStyle = hexWithAlpha(color, alpha * 0.9);
+            ctx.font = `600 ${Math.max(7, R * 0.055)}px "Segoe UI", sans-serif`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(`${c.hits}`, px + R * 0.055, py - R * 0.045);
+            ctx.restore();
+          }
+        }
+      }
+
+      // --- priority pointer + bearing readout ---
+      if (s.bearingReadout && primary) {
+        const a = toCanvasAngle(primary.angle);
+        const color = colors[primary.band];
+        const held = now - primary.lastHit;
+        const fade = Math.max(0.25, 1 - held / Math.max(1, s.contactHoldMs));
+        ctx.save();
+        ctx.strokeStyle = hexWithAlpha(color, 0.5 * fade);
+        ctx.lineWidth = hc ? 2.5 : 1.8;
+        ctx.setLineDash([R * 0.03, R * 0.03]);
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(a) * R * 0.14, cy + Math.sin(a) * R * 0.14);
+        ctx.lineTo(cx + Math.cos(a) * R * 0.8, cy + Math.sin(a) * R * 0.8);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = hexWithAlpha(color, 0.95);
+        ctx.font = `700 ${Math.max(11, R * 0.15)}px "Segoe UI", sans-serif`;
+        ctx.fillText(clockBearing(primary.angle), cx, cy + R * 0.3);
+        ctx.fillStyle = dark ? "rgba(200, 215, 200, 0.72)" : "rgba(40, 55, 40, 0.78)";
+        ctx.font = `500 ${Math.max(8, R * 0.068)}px "Segoe UI", sans-serif`;
+        const bits = [proximityLabel(primary.proximity)];
+        if (primary.hits > 1) bits.push(`×${primary.hits}`);
+        if (!rs.surround) bits.push("front only");
+        ctx.fillText(bits.join(" · "), cx, cy + R * 0.44);
+        ctx.restore();
+      }
+
+      // --- rear alert ---
       if (s.rearAlert) {
-        for (const born of radarState.rearFlashes) {
+        for (const born of rs.rearFlashes) {
           const t = (now - born) / 180;
           if (t >= 1) continue;
           ctx.beginPath();
@@ -194,8 +301,8 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
         }
       }
 
-      // --- voice/comms center glow (non-positional sound) ---
-      centerGlow.current += (radarState.center - centerGlow.current) * 0.25;
+      // --- voice/comms center glow ---
+      centerGlow.current += (rs.center - centerGlow.current) * 0.25;
       if (centerGlow.current > 0.02) {
         const g = centerGlow.current;
         const glowR = R * (0.12 + 0.1 * g);
@@ -209,8 +316,8 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
         ctx.fill();
       }
 
-      // --- center dot (breathes with overall level, no flashing) ---
-      const level = Math.min(1, radarState.overall);
+      // --- center dot ---
+      const level = Math.min(1, rs.overall);
       ctx.beginPath();
       ctx.arc(cx, cy, 3 + level * 4, 0, Math.PI * 2);
       ctx.fillStyle = dark
@@ -219,9 +326,6 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
       ctx.fill();
 
       // --- capture diagnostic ---
-      // A blank radar and a broken capture look identical, which is useless if
-      // you cannot hear whether anything is playing. This only appears when
-      // something is actually wrong.
       const flags = flagsRef.current;
       if (flags.noAudio || flags.notReceiving) {
         const msg = flags.notReceiving ? "NO CAPTURE" : "NO AUDIO";
@@ -229,13 +333,10 @@ export default function Radar({ state, settings, noAudio, notReceiving }: Props)
         ctx.save();
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        const pulse = 0.55 + 0.25 * Math.sin(now / 400);
-        ctx.fillStyle = hexWithAlpha(colors.alert, pulse);
+        ctx.fillStyle = hexWithAlpha(colors.alert, 0.55 + 0.25 * Math.sin(now / 400));
         ctx.font = `700 ${Math.max(11, R * 0.13)}px "Segoe UI", sans-serif`;
         ctx.fillText(msg, cx, cy - R * 0.3);
-        ctx.fillStyle = dark
-          ? `rgba(200, 215, 200, 0.75)`
-          : `rgba(40, 55, 40, 0.8)`;
+        ctx.fillStyle = dark ? "rgba(200, 215, 200, 0.75)" : "rgba(40, 55, 40, 0.8)";
         ctx.font = `500 ${Math.max(9, R * 0.075)}px "Segoe UI", sans-serif`;
         ctx.fillText(sub, cx, cy - R * 0.13);
         ctx.restore();

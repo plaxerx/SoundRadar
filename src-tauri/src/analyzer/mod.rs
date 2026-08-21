@@ -52,15 +52,34 @@ pub struct AnalyzerParams {
 
 // Deliberately non-contiguous bands with guard gaps between them, so that a
 // mid-range source's harmonic skirts don't automatically light up low and
-// high. Low = drum/bass/vehicle fundamentals, mid = melodic body, voices,
-// footstep body, high = cymbal/gunshot-crack sizzle well above melodic
-// harmonics. Content in the gaps still exists — it just doesn't get to claim
-// a band identity. "If everything is mid, nothing is mid."
+// high. Content in the gaps still exists — it just doesn't get to claim a band
+// identity. "If everything is mid, nothing is mid."
+//
+// Edges checked against ~50 min of recorded gameplay: transient energy
+// concentrates at 200-1400 Hz (~48%) and below 200 Hz (~28%, peaking in
+// 60-120 Hz), with only ~13% landing in 2.6-9 kHz. The low edge was widened to
+// 200 Hz to cover the measured LF lobe; the sparse high band is compensated
+// with a gate offset instead of a gain (see BAND_GATE_TRIM).
 const BANDS: [(&str, f32, f32); 3] = [
-    ("low", 40.0, 160.0),
-    ("mid", 250.0, 1400.0),
-    ("high", 2800.0, 8000.0),
+    ("low", 40.0, 200.0),
+    ("mid", 260.0, 1400.0),
+    ("high", 2600.0, 9000.0),
 ];
+
+/// Per-band gate trim in dB, correcting for how little of a typical event's
+/// energy lands in each band. The high band carries ~13% of event energy
+/// against the mid band's ~48%, so without this it needs a much louder event
+/// to cross the same threshold — which is exactly backwards, since the crisp
+/// high-frequency transients are the most localisable cues we have.
+const BAND_GATE_TRIM: [f32; 3] = [0.0, 0.0, -4.0];
+
+/// Probe ranges for the distance estimate. Air absorption strips high
+/// frequencies with distance, so an event rich in 2.6-9 kHz is near and one
+/// carrying only sub-200 Hz energy is far. Measured HF/LF ratio across
+/// recorded gameplay spans p25 0.06 to p75 4.46 — wide enough to be a usable
+/// discriminator, and it is ordinary acoustics rather than game knowledge.
+const NEAR_PROBE_HZ: (f32, f32) = (2600.0, 9000.0);
+const FAR_PROBE_HZ: (f32, f32) = (40.0, 200.0);
 /// 10-degree angular buckets around the full circle.
 const NUM_BUCKETS: usize = 36;
 const BUCKET_DEG: f32 = 360.0 / NUM_BUCKETS as f32;
@@ -77,6 +96,7 @@ const MAX_HZ: f32 = 8000.0;
 const MAX_LOG_LINES: u64 = 400_000;
 
 #[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 struct Pulse {
     /// Stable id of the tracked source. 0 = untracked.
     id: u32,
@@ -87,6 +107,12 @@ struct Pulse {
     onset: bool,
     /// Subtle-but-distinct directional sound (quiet footsteps above ambience).
     subtle: bool,
+    /// 0 = only low frequencies survive (far away), 1 = high frequencies
+    /// present (near). Derived from the HF/LF balance *in this direction*.
+    proximity: f32,
+    /// Sharp attack rather than a sustained tone — footsteps, shots, impacts
+    /// rather than engines, wind or music.
+    transient: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -123,6 +149,11 @@ struct Track {
     /// Frames this track has been alive; long-lived faint tracks are the
     /// "green channel" (sustained ambient-ish directional sound).
     age: u32,
+    /// Decays after each sharp attack. High = this is an impact-like event
+    /// (step, shot, door) rather than a sustained tone (engine, wind, music).
+    sharpness: f32,
+    /// Smoothed HF/LF balance in this direction: 1 = near, 0 = distant.
+    proximity: f32,
 }
 
 impl Track {
@@ -479,6 +510,81 @@ pub fn run(
                 .collect()
         });
 
+        // --- per-bin direction, computed once and shared by every band ---
+        // Each bin's angle is independent of which band claims it, so deriving
+        // it once also lets the distance probes below reuse the same geometry.
+        let mut bin_angle = vec![0.0f32; nbins];
+        let mut bin_energy = vec![0.0f32; nbins];
+        if channels >= 2 {
+            for bin in 0..nbins {
+                let (angle, energy) = if let Some(map) = &adjusted {
+                    let mut x = 0.0f32;
+                    let mut y = 0.0f32;
+                    let mut used = 0.0f32;
+                    for (ch, entry) in map.iter().enumerate() {
+                        if let Some((d, w)) = entry {
+                            let e = spectra[ch][bin] * w;
+                            let r = d.to_radians();
+                            x += e * r.sin();
+                            y += e * r.cos();
+                            used += e;
+                        }
+                    }
+                    if used < 1e-12 {
+                        (0.0, 0.0)
+                    } else {
+                        (x.atan2(y).to_degrees(), used)
+                    }
+                } else {
+                    let l = spectra[0][bin];
+                    let r = spectra[1][bin];
+                    let e = l + r;
+                    if e < 1e-12 {
+                        (0.0, 0.0)
+                    } else {
+                        (((r - l) / e).clamp(-1.0, 1.0) * 90.0, e)
+                    }
+                };
+                bin_angle[bin] = angle;
+                bin_energy[bin] = energy;
+            }
+        }
+
+        // --- directional distance probes ---
+        // High frequencies are absorbed by air far more quickly than low ones,
+        // so the HF/LF balance *arriving from a given direction* is a physical
+        // proxy for how far away that source is. Accumulated per direction so a
+        // distant thump on one bearing is not confused by a nearby crack on
+        // another.
+        let mut near_hist = [0.0f32; NUM_BUCKETS];
+        let mut far_hist = [0.0f32; NUM_BUCKETS];
+        if channels >= 2 {
+            let probe = |lo: f32, hi: f32| {
+                let a = ((lo / bin_hz).ceil() as usize).min(max_bin);
+                let b = ((hi / bin_hz).floor() as usize).min(max_bin);
+                (a, b)
+            };
+            let (n0, n1) = probe(NEAR_PROBE_HZ.0, NEAR_PROBE_HZ.1);
+            let (f0, f1) = probe(FAR_PROBE_HZ.0, FAR_PROBE_HZ.1);
+            for bin in n0..=n1.max(n0) {
+                if bin_energy[bin] > 0.0 {
+                    near_hist[bucket_of(bin_angle[bin])] += bin_energy[bin];
+                }
+            }
+            for bin in f0..=f1.max(f0) {
+                if bin_energy[bin] > 0.0 {
+                    far_hist[bucket_of(bin_angle[bin])] += bin_energy[bin];
+                }
+            }
+        }
+        // Spread each probe over neighbouring buckets so a track sitting on a
+        // bucket edge still gets a stable reading.
+        let probe_at = |hist: &[f32; NUM_BUCKETS], b: usize| -> f32 {
+            let p = hist[(b + NUM_BUCKETS - 1) % NUM_BUCKETS];
+            let n = hist[(b + 1) % NUM_BUCKETS];
+            0.25 * p + 0.5 * hist[b] + 0.25 * n
+        };
+
         let mut pulses: Vec<Pulse> = Vec::new();
         let mut band_levels = [0.0f32; 3];
 
@@ -492,7 +598,10 @@ pub fn run(
 
             // Band weighting is a gate offset in dB (a linear multiplier would
             // be swallowed by the adaptive floor). 300% ≈ 9.5 dB more sensitive.
-            let band_gate = gate_db - 20.0 * band_gains[bi].max(0.01).log10();
+            // BAND_GATE_TRIM compensates for bands that inherently carry less
+            // of an event's energy.
+            let band_gate =
+                gate_db - 20.0 * band_gains[bi].max(0.01).log10() + BAND_GATE_TRIM[bi];
 
             // --- band total (mono fallback + diagnostics readout) ---
             let total: f32 = (lo_bin..=hi_bin)
@@ -528,42 +637,20 @@ pub fn run(
                         confidence: 0.0,
                         onset: false,
                         subtle: false,
+                        proximity: 0.5,
+                        transient: false,
                     });
                 }
                 continue;
             }
 
-            // --- angular energy histogram from per-bin directions ---
+            // --- angular energy histogram from the shared per-bin directions ---
             let mut hist = [0.0f32; NUM_BUCKETS];
             for bin in lo_bin..=hi_bin {
-                let (angle, energy) = if let Some(map) = &adjusted {
-                    let mut x = 0.0f32;
-                    let mut y = 0.0f32;
-                    let mut used = 0.0f32;
-                    for (ch, entry) in map.iter().enumerate() {
-                        if let Some((d, w)) = entry {
-                            let e = spectra[ch][bin] * w;
-                            let r = d.to_radians();
-                            x += e * r.sin();
-                            y += e * r.cos();
-                            used += e;
-                        }
-                    }
-                    if used < 1e-12 {
-                        continue;
-                    }
-                    (x.atan2(y).to_degrees(), used)
-                } else {
-                    let l = spectra[0][bin];
-                    let r = spectra[1][bin];
-                    let e = l + r;
-                    if e < 1e-12 {
-                        continue;
-                    }
-                    let pan = ((r - l) / e).clamp(-1.0, 1.0);
-                    (pan * 90.0, e)
-                };
-                hist[bucket_of(angle)] += energy * vote_w[bin];
+                if bin_energy[bin] <= 0.0 {
+                    continue;
+                }
+                hist[bucket_of(bin_angle[bin])] += bin_energy[bin] * vote_w[bin];
             }
 
             // --- per-bucket adaptive floors -> excess (0..1) ---
@@ -678,6 +765,7 @@ pub fn run(
                             // fresh distinct sound again.
                             if strength > t.strength * 1.6 && strength > 0.1 {
                                 t.fresh = true;
+                                t.sharpness = 1.0;
                             }
                             t.strength = strength;
                         } else {
@@ -698,6 +786,8 @@ pub fn run(
                                 confidence,
                                 fresh: true,
                                 age: 0,
+                                sharpness: 1.0,
+                                proximity: 0.5,
                             });
                             next_track_id = next_track_id.wrapping_add(1).max(1);
                             matched.push(true);
@@ -713,7 +803,19 @@ pub fn run(
             }
             state.tracks.retain(|t| t.strength > 0.03);
 
-            for t in &state.tracks {
+            // Sample the distance probes along each track's bearing, then emit.
+            for t in state.tracks.iter_mut() {
+                let b = bucket_of(t.angle_deg());
+                let near = probe_at(&near_hist, b);
+                let far = probe_at(&far_hist, b);
+                if near + far > 1e-12 {
+                    // Weight toward HF presence: full-band content reads near,
+                    // LF-only reads far.
+                    let raw = (near / (near + far)).clamp(0.0, 1.0);
+                    t.proximity += (raw - t.proximity) * 0.25;
+                }
+                t.sharpness *= 0.94;
+
                 // Green channel: sustained, faint, directional sound —
                 // ambience-adjacent signals distinct from the transient taps
                 // (band colors). Faint boost widens its net.
@@ -729,6 +831,8 @@ pub fn run(
                     confidence: t.confidence,
                     onset: t.fresh && t.strength > 0.1,
                     subtle,
+                    proximity: t.proximity,
+                    transient: t.sharpness > 0.35,
                 });
             }
         }

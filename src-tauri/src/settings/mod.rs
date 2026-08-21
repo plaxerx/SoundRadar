@@ -19,6 +19,10 @@ pub struct Settings {
     pub arc_width: f32,
     pub rear_alert: bool,
     pub display_mode: String,
+    pub contact_hold_ms: u32,
+    pub bearing_readout: bool,
+    pub transient_focus: f32,
+    pub proximity_rings: bool,
     pub session_log: bool,
     pub low_muted: bool,
     pub mid_muted: bool,
@@ -55,6 +59,10 @@ impl Default for Settings {
             arc_width: 0.5,
             rear_alert: true,
             display_mode: "wedges".into(),
+            contact_hold_ms: 4000,
+            bearing_readout: true,
+            transient_focus: 0.6,
+            proximity_rings: true,
             session_log: false,
             low_muted: false,
             mid_muted: false,
@@ -98,6 +106,8 @@ pub struct TuningPreset {
     pub arc_width: f32,
     pub rear_alert: bool,
     pub display_mode: String,
+    pub contact_hold_ms: u32,
+    pub transient_focus: f32,
     pub low_muted: bool,
     pub mid_muted: bool,
     pub high_muted: bool,
@@ -120,6 +130,8 @@ impl Default for TuningPreset {
             arc_width: s.arc_width,
             rear_alert: s.rear_alert,
             display_mode: s.display_mode,
+            contact_hold_ms: s.contact_hold_ms,
+            transient_focus: s.transient_focus,
             low_muted: s.low_muted,
             mid_muted: s.mid_muted,
             high_muted: s.high_muted,
@@ -143,6 +155,8 @@ impl TuningPreset {
             arc_width: s.arc_width,
             rear_alert: s.rear_alert,
             display_mode: s.display_mode.clone(),
+            contact_hold_ms: s.contact_hold_ms,
+            transient_focus: s.transient_focus,
             low_muted: s.low_muted,
             mid_muted: s.mid_muted,
             high_muted: s.high_muted,
@@ -162,6 +176,8 @@ impl TuningPreset {
         s.arc_width = self.arc_width;
         s.rear_alert = self.rear_alert;
         s.display_mode = self.display_mode.clone();
+        s.contact_hold_ms = self.contact_hold_ms;
+        s.transient_focus = self.transient_focus;
         s.low_muted = self.low_muted;
         s.mid_muted = self.mid_muted;
         s.high_muted = self.high_muted;

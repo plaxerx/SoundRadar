@@ -48,8 +48,10 @@ self filter, faint boost) are unaffected by this rule.
    usable bins in the low band on a 96 kHz endpoint.
 3. Capture RMS → `input_level` / `input_db`, emitted every frame so the UI can
    prove audio is arriving.
-4. Per-bin direction: stereo pan formula, or surround speaker-vector sum
-   (channel maps in `channel_angles`; rear-bias warp applied).
+4. Per-bin direction is computed **once** into `bin_angle` / `bin_energy`
+   (stereo pan formula, or surround speaker-vector sum; channel maps in
+   `channel_angles`, rear-bias warp applied) and shared by every band and by
+   the distance probes.
 5. **Precedence-effect vote weights**: onset flux × L/R coherence. Sustained
    reverb tails vote weakly so transients dominate localisation.
 6. **Per-bin centre routing** (replaces the old global `detect_comms`): a
@@ -80,8 +82,72 @@ self filter, faint boost) are unaffected by this rule.
     confidence > 0.3. Rendered ≤75% opacity.
 15. Rear alert: onset, strength 0.05–0.45 (faint only), rear ±60°, **and only
     when `surround` is true** — see the stereo limitation below.
-16. Emits `audio-frame` at 60 Hz; optional JSONL session log with automatic
+16. Directional near/far probes accumulate HF and LF energy per bucket; each
+    track samples them along its own bearing to get `proximity` (1 = near,
+    0 = distant). `sharpness` decays after each attack and drives `transient`.
+17. Emits `audio-frame` at 60 Hz; optional JSONL session log with automatic
     rollover at 400k lines.
+
+## What the recorded-gameplay corpus did and did not establish
+
+~50 minutes of the user's own PUBG captures (28 clips sampled across every
+session folder in `D:\My Videos\Game Clips\Outplayed\PUBG`, game-audio track
+2 of 3) were analysed with onset detection plus per-event fingerprinting.
+
+**Could not be established — do not claim otherwise:**
+
+- The recordings are effectively **mono**: the side channel (L−R) sits ~25 dB
+  below the mid channel, so they carry almost no directional information.
+  Nothing about direction estimation can be tuned from them.
+- Rhythm-based segmentation (grouping onsets into runs with stable inter-onset
+  intervals) produced regimes whose spectra were **statistically
+  indistinguishable** — centroids 584–916 Hz across "auto gunfire", "burst",
+  "run footsteps" and "walk footsteps".
+- Grouping transients by their local background level (per-clip terciles) gave
+  the same answer: centroids 842–958 Hz, band distributions within 1–2 %, decay
+  144–165 ms, in every group.
+- Outplayed clips are kill-triggered highlights, so the corpus is dominated by
+  gunfire and contains few isolated footstep passages. There are no ground-truth
+  labels, so clusters can be formed but never verified.
+
+**Conclusion: a validated footstep classifier cannot be built from this data**,
+and a game-specific sound classifier is on the never-do list regardless. Any
+"footstep detection" claim would be fabricated precision.
+
+**Was established, and is now used:**
+
+| Measurement | Value | Where it is used |
+| --- | --- | --- |
+| HF(2.6–9 k)/LF(<200) ratio | p25 0.06 → p75 4.46 | `NEAR_PROBE_HZ` / `FAR_PROBE_HZ` distance estimate |
+| Energy 200–1400 Hz | 48–49 % | mid band edges confirmed |
+| Energy <200 Hz | 27–29 %, peak 60–120 Hz | low band widened to 40–200 Hz |
+| Energy 2.6–9 kHz | 13–14 % | `BAND_GATE_TRIM` gives the high band −4 dB |
+| Transient decay | ~150 ms median | contact hold / envelope timing |
+| Onset rise over background | ~20 dB | gate calibration |
+
+The distance estimate is ordinary acoustics (air absorbs highs with distance),
+not game knowledge, which is why it is acceptable here.
+
+## Contacts and bearing guidance
+
+The operational problem: a footstep is over in well under a second, so a mark
+that dies with the sound is only useful if you were already looking at the
+radar. Contacts (`useAudioFrames.ts`) hold impact-like events on screen after
+the sound decays.
+
+- Only `transient` onsets become contacts, so engines and wind never bury a step.
+- Hits within 22° and 1.6 s merge into one contact and increment `hits`; a
+  repeating contact is someone moving.
+- `scoreContact` deliberately ranks **quiet, repeating** sources highest — a
+  loud nearby shot is already obvious; a faint repeating contact is the thing
+  worth being pointed at.
+- The highest-scoring contact drives a dashed pointer plus a clock-position
+  readout ("10:30 · close · ×3"), because callouts are made in clock positions.
+- Contact radius encodes the distance estimate when `proximityRings` is on.
+- `transientFocus` dims sustained sources in the live wedge layer.
+
+Settings: `contactHoldMs`, `transientFocus`, `bearingReadout`, `proximityRings`
+(first two are captured by presets).
 
 ## The stereo limitation (structural, not a bug)
 

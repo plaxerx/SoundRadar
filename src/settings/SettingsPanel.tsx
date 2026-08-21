@@ -12,7 +12,13 @@ interface Props {
   onClose: () => void;
 }
 
-type SectionName = "detect" | "display" | "window" | "presets" | "advanced";
+type SectionName =
+  | "detect"
+  | "contacts"
+  | "display"
+  | "window"
+  | "presets"
+  | "advanced";
 
 export default function SettingsPanel({
   settings,
@@ -223,6 +229,50 @@ export default function SettingsPanel({
           percent
           hint="Band weighting shifts each band's threshold. 300% ≈ 9.5 dB more sensitive."
           onChange={(v) => set("highGain", v)}
+        />
+      </Section>
+
+      <Section
+        title="Contacts &amp; guidance"
+        open={open === "contacts"}
+        onToggle={() => toggleSection("contacts")}
+      >
+        <p className="hint">
+          A footstep is over in well under a second. Contacts keep impact-like
+          events on the radar afterwards, so you can glance over once something
+          has already happened and still be pointed at it.
+        </p>
+        <Slider
+          label="Contact hold"
+          value={settings.contactHoldMs}
+          min={0}
+          max={8000}
+          step={250}
+          unit="ms"
+          hint="How long a contact stays on the radar after its last hit. 0 turns contacts off."
+          onChange={(v) => set("contactHoldMs", Math.round(v))}
+        />
+        <Slider
+          label="Transient focus"
+          value={settings.transientFocus}
+          min={0}
+          max={1}
+          step={0.05}
+          percent
+          hint="Dims sustained sources (engines, wind, music) so impacts — steps, shots, doors — carry the display."
+          onChange={(v) => set("transientFocus", v)}
+        />
+        <Toggle
+          label="Clock ring and bearing readout"
+          checked={settings.bearingReadout}
+          hint="Clock numerals on the rim, plus the bearing of the highest-priority contact in callout form."
+          onChange={(v) => set("bearingReadout", v)}
+        />
+        <Toggle
+          label="Distance from frequency balance"
+          checked={settings.proximityRings}
+          hint="Air absorbs high frequencies with distance, so bright events are drawn nearer the centre and low-only rumbles out at the rim. An estimate, not a rangefinder."
+          onChange={(v) => set("proximityRings", v)}
         />
       </Section>
 
