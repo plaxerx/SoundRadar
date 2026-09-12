@@ -3,3 +3,13 @@ dist/
 src-tauri/target/
 src-tauri/gen/schemas/
 app-icon.png
+
+# Machine-specific: local Cargo target-dir override (see HANDOFF.md).
+src-tauri/.cargo/
+
+# Local editor / assistant settings.
+.claude/
+
+# Tuning artefacts: extracted audio and replay logs can be hundreds of MB.
+*.f32
+session-*.jsonl

@@ -109,6 +109,19 @@ body,
   font-size: 12px;
 }
 
+/* The panel is a scrolling flex column. Without this, children inherit
+   flex-shrink:1 and get squeezed instead of scrolling — sections collapse to
+   thin strips and `overflow:hidden` clips their titles away, which reads as
+   settings having been deleted. Everything keeps its natural height and the
+   panel scrolls, which is the intent. */
+.settings-panel > * {
+  flex: 0 0 auto;
+}
+
+.section-body > * {
+  flex: 0 0 auto;
+}
+
 .theme-light .settings-panel {
   background: rgba(243, 245, 240, 0.97);
   border-color: rgba(60, 80, 60, 0.4);

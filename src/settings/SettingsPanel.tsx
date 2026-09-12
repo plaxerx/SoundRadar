@@ -340,7 +340,7 @@ export default function SettingsPanel({
           max={1}
           step={0.01}
           percent
-          hint="Wedge angle from 1° to 30° (also scales falling circles)."
+          hint="Wedge angle from 1° to 20° (also scales falling circles)."
           onChange={(v) => set("arcWidth", v)}
         />
         <Toggle

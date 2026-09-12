@@ -113,8 +113,10 @@ fn capture_loop(
 
         let channels = config.channels() as usize;
         let sample_rate = config.sample_rate().0;
-        // Keep ~170 ms of audio; the analyzer only reads the newest 2048 frames.
+        // Keep ~170 ms of audio. The analyzer reads the newest ~43 ms window
+        // (2048 frames at 48 kHz, scaling with the sample rate).
         let max_len = channels * (sample_rate as usize / 6);
+        let opened_name = device.name().ok();
 
         {
             let mut b = buffer.lock().unwrap();
@@ -124,6 +126,10 @@ fn capture_loop(
         }
 
         let cb_buffer = buffer.clone();
+        // Set by cpal when the stream dies (device unplugged, driver reset,
+        // endpoint taken exclusively) so the loop below can reopen it.
+        let failed = Arc::new(AtomicBool::new(false));
+        let cb_failed = failed.clone();
         let stream = device.build_input_stream(
             &config.config(),
             move |data: &[f32], _| {
@@ -134,7 +140,10 @@ fn capture_loop(
                     b.samples.drain(..len - max_len);
                 }
             },
-            |err| eprintln!("audio stream error: {err}"),
+            move |err| {
+                eprintln!("audio stream error: {err}");
+                cb_failed.store(true, Ordering::Relaxed);
+            },
             None,
         );
 
@@ -152,9 +161,26 @@ fn capture_loop(
             continue;
         }
 
-        // Hold the stream alive until asked to stop.
+        // Hold the stream until asked to stop — or until it has to be reopened.
+        //
+        // This used to wait only for shutdown, so a dead stream stayed dead
+        // (the radar sat on NO AUDIO until restart), and "Auto" kept capturing
+        // the old device after Windows' default output changed.
+        let mut ticks = 0u32;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            ticks += 1;
+            if device_name.is_none() && ticks % 20 == 0 {
+                let current = cpal::default_host()
+                    .default_output_device()
+                    .and_then(|d| d.name().ok());
+                if current.is_some() && current != opened_name {
+                    break;
+                }
+            }
         }
         drop(stream);
     }

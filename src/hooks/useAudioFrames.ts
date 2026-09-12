@@ -80,6 +80,12 @@ const MERGE_MS = 1600;
 const CONTACT_MAX_MS = 10000;
 const MAX_CONTACTS = 12;
 
+/** Signed shortest rotation from `from` to `to`, in (−180, 180]. */
+function signedAngleDelta(from: number, to: number): number {
+  const d = (((to - from) % 360) + 540) % 360 - 180;
+  return d === -180 ? 180 : d;
+}
+
 function angularDistance(a: number, b: number): number {
   const d = Math.abs(((a - b) % 360) + 360) % 360;
   return d > 180 ? 360 - d : d;
@@ -152,7 +158,9 @@ export function useAudioFrames(): {
             angularDistance(c.angle, p.angle!) < MERGE_DEG
         );
         if (existing) {
-          existing.angle += (p.angle - existing.angle) * 0.35;
+          // Shortest way round: a rear contact at 175° receiving a hit at
+          // −175° must move 10°, not swing 350° to the wrong side of the radar.
+          existing.angle += signedAngleDelta(existing.angle, p.angle) * 0.35;
           existing.strength = Math.max(existing.strength, p.strength);
           existing.proximity += (p.proximity - existing.proximity) * 0.4;
           existing.confidence = Math.max(existing.confidence, p.confidence);

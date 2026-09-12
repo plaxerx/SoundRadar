@@ -26,6 +26,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::audio::CaptureBuffer;
 
 /// Analyzer tuning shared with the UI thread; sliders apply instantly.
+#[derive(Debug, Clone)]
 pub struct AnalyzerParams {
     /// 0..1 — lowers the detection gate (does NOT scale input energy).
     pub sensitivity: f32,
@@ -98,7 +99,7 @@ const CONSENSUS_DEG: f32 = 30.0;
 const SIDELOBE_DEG: f32 = 55.0;
 const SIDELOBE_RATIO: f32 = 0.5;
 /// Max simultaneous directional sources shown per band.
-const MAX_TRACKS: usize = 3;
+const MAX_TRACKS: usize = 2;
 /// Target analysis window length. FFT size scales with the device sample rate
 /// so frequency resolution stays constant whether the endpoint runs at 44.1,
 /// 48, 96 or 192 kHz (a fixed 2048 gave only 3 usable bins in the low band at
@@ -111,7 +112,7 @@ const MAX_LOG_LINES: u64 = 400_000;
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct Pulse {
+pub struct Pulse {
     /// Stable id of the tracked source. 0 = untracked.
     id: u32,
     angle: Option<f32>,
@@ -131,7 +132,7 @@ struct Pulse {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct AudioFrame {
+pub struct AudioFrame {
     pulses: Vec<Pulse>,
     overall: f32,
     /// Non-positional (voice/music/centered) energy, shown as a center glow.
@@ -168,6 +169,10 @@ struct Track {
     sharpness: f32,
     /// Smoothed HF/LF balance in this direction: 1 = near, 0 = distant.
     proximity: f32,
+    /// Frames since this track last produced an onset.
+    since_onset: u32,
+    /// Bearing observed for this track on the current frame (degrees).
+    observed_deg: f32,
 }
 
 impl Track {
@@ -182,6 +187,14 @@ struct BandState {
     /// Adaptive floor for the band's total energy (mono display fallback).
     total_floor_db: f32,
     total_smoothed: f32,
+    /// Adaptive floor for the band's whole direction histogram. Bounds how far
+    /// any single bucket's floor may fall (see `BUCKET_FLOOR_MARGIN_DB`).
+    hist_floor_db: f32,
+    /// Per-bucket peak-hold envelope, so a bucket that briefly receives no
+    /// bins does not read as silence one frame and a maximal event the next.
+    bucket_env: [f32; NUM_BUCKETS],
+    /// Recent band level (dB) that an attack must rise above.
+    recent_db: f32,
     tracks: Vec<Track>,
 }
 
@@ -191,6 +204,9 @@ impl BandState {
             bucket_floors: [FLOOR_MIN_DB; NUM_BUCKETS],
             total_floor_db: FLOOR_MIN_DB,
             total_smoothed: 0.0,
+            hist_floor_db: FLOOR_MIN_DB,
+            bucket_env: [0.0; NUM_BUCKETS],
+            recent_db: FLOOR_MIN_DB,
             tracks: Vec::new(),
         }
     }
@@ -200,6 +216,37 @@ impl BandState {
 /// -120 dB given our epsilon, so this is effectively "no clamp" — the previous
 /// -100 clamp interacted badly with quiet sources.
 const FLOOR_MIN_DB: f32 = -130.0;
+
+/// How far below an even share of the band's typical energy a bucket's floor
+/// may sit.
+///
+/// Per-direction floors are what stop a loud sound on one side from masking a
+/// faint one elsewhere — but unbounded they were the single biggest source of
+/// false detections. On real stereo game audio, per-bin pan scatters energy so
+/// a bucket is often empty for a frame; its floor then collapsed to digital
+/// silence and the next sliver of energy read as ~100 dB above floor, a maximal
+/// event. The gate and ambient controls were rounding errors against that gap,
+/// which is why no setting could calm the display. Measured on 20 min of stereo
+/// gameplay this produced ~330 onsets/min with chance-level recall.
+const BUCKET_FLOOR_MARGIN_DB: f32 = 6.0;
+
+/// Per-frame decay of the bucket peak-hold envelope. Attack stays instant.
+const BUCKET_ENV_DECAY: f32 = 0.6;
+
+/// An onset needs the band's total energy to rise this far above its recent
+/// level in one frame: the audio decides *when* something happened, and the
+/// direction tracks only decide *where*.
+///
+/// Onsets used to be decided per track, by comparing strength with the track's
+/// own decaying display envelope. That envelope loses ~39% in 100 ms, so any
+/// sound merely holding its level re-triggered about ten times a second, and
+/// every live track (up to nine) did so independently. Measured on stereo
+/// gameplay, 71% of all onsets were those false re-attacks and the onset
+/// stream matched real transients no better than chance.
+const BAND_ATTACK_DB: f32 = 6.0;
+/// Minimum frames between onsets on one track (~180 ms). Running footsteps
+/// land 300-450 ms apart, so nothing real is lost.
+const ONSET_REFRACTORY: u32 = 11;
 
 /// Track an adaptive noise floor toward `db`.
 ///
@@ -278,106 +325,133 @@ fn angular_distance(a: f32, b: f32) -> f32 {
     }
 }
 
-pub fn run(
-    app: AppHandle,
-    buffer: Arc<Mutex<CaptureBuffer>>,
-    params: Arc<Mutex<AnalyzerParams>>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut planner = FftPlanner::<f32>::new();
-    let mut fft: Option<Arc<dyn Fft<f32>>> = None;
-    let mut fft_size = 0usize;
-    let mut hann: Vec<f32> = Vec::new();
-    let mut scratch: Vec<Complex<f32>> = Vec::new();
+/// Everything that persists between analysis frames.
+///
+/// Kept free of any Tauri or capture types so the exact same DSP runs in the
+/// live app and in the offline replay tool (`examples/replay.rs`), which feeds
+/// recorded gameplay through it to tune against real audio.
+pub struct Analyzer {
+    planner: FftPlanner<f32>,
+    fft: Option<Arc<dyn Fft<f32>>>,
+    fft_size: usize,
+    hann: Vec<f32>,
+    scratch: Vec<Complex<f32>>,
+    band_states: Vec<BandState>,
+    /// Non-positional (centered) energy gets its own adaptive floor + envelope.
+    center_floor_db: f32,
+    center_smoothed: f32,
+    next_track_id: u32,
+    /// Per-channel power spectra up to the highest analyzed bin.
+    spectra: Vec<Vec<f32>>,
+    /// Complex spectra of the front L/R pair, for coherence estimation.
+    spec_c0: Vec<Complex<f32>>,
+    spec_c1: Vec<Complex<f32>>,
+    /// Precedence-effect state: previous per-bin power (for onset flux) and
+    /// running cross-spectrum EMAs (for L/R coherence).
+    prev_power: Vec<f32>,
+    coh_re: Vec<f32>,
+    coh_im: Vec<f32>,
+    coh_ll: Vec<f32>,
+    coh_rr: Vec<f32>,
+    vote_w: Vec<f32>,
+}
 
-    let mut band_states: Vec<BandState> = (0..BANDS.len()).map(|_| BandState::new()).collect();
-    // Non-positional (centered) energy gets its own adaptive floor + envelope.
-    let mut center_floor_db = FLOOR_MIN_DB;
-    let mut center_smoothed = 0.0f32;
+impl Default for Analyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    let mut next_track_id: u32 = 1;
-    let mut log_writer: Option<BufWriter<File>> = None;
-    let mut log_lines: u64 = 0;
-    let mut log_part: u32 = 0;
-    let mut log_frames: u32 = 0;
-    let log_epoch = Instant::now();
-
-    let mut channel_data: Vec<Vec<f32>> = Vec::new();
-    // Per-channel power spectra up to the highest analyzed bin.
-    let mut spectra: Vec<Vec<f32>> = Vec::new();
-    // Complex spectra of the front L/R pair, for coherence estimation.
-    let mut spec_c0: Vec<Complex<f32>> = Vec::new();
-    let mut spec_c1: Vec<Complex<f32>> = Vec::new();
-    // Precedence-effect state: previous per-bin power (for onset flux) and
-    // running cross-spectrum EMAs (for L/R coherence).
-    let mut prev_power: Vec<f32> = Vec::new();
-    let mut coh_re: Vec<f32> = Vec::new();
-    let mut coh_im: Vec<f32> = Vec::new();
-    let mut coh_ll: Vec<f32> = Vec::new();
-    let mut coh_rr: Vec<f32> = Vec::new();
-    let mut vote_w: Vec<f32> = Vec::new();
-
-    while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(16));
-
-        // Re-plan the FFT if the device sample rate changed.
-        let wanted_rate = {
-            let b = buffer.lock().unwrap();
-            b.sample_rate
-        };
-        if wanted_rate == 0 {
-            continue;
+impl Analyzer {
+    pub fn new() -> Self {
+        Analyzer {
+            planner: FftPlanner::new(),
+            fft: None,
+            fft_size: 0,
+            hann: Vec::new(),
+            scratch: Vec::new(),
+            band_states: (0..BANDS.len()).map(|_| BandState::new()).collect(),
+            center_floor_db: FLOOR_MIN_DB,
+            center_smoothed: 0.0,
+            next_track_id: 1,
+            spectra: Vec::new(),
+            spec_c0: Vec::new(),
+            spec_c1: Vec::new(),
+            prev_power: Vec::new(),
+            coh_re: Vec::new(),
+            coh_im: Vec::new(),
+            coh_ll: Vec::new(),
+            coh_rr: Vec::new(),
+            vote_w: Vec::new(),
         }
-        let wanted_size = fft_size_for(wanted_rate);
-        if wanted_size != fft_size {
-            fft_size = wanted_size;
-            fft = Some(planner.plan_fft_forward(fft_size));
-            hann = (0..fft_size)
+    }
+
+    /// Samples per channel the next frame needs at this rate. Re-plans the FFT
+    /// when the device sample rate changes.
+    pub fn window_len(&mut self, sample_rate: u32) -> usize {
+        let wanted = fft_size_for(sample_rate.max(1));
+        if wanted != self.fft_size {
+            self.fft_size = wanted;
+            self.fft = Some(self.planner.plan_fft_forward(wanted));
+            self.hann = (0..wanted)
                 .map(|i| {
-                    let x = std::f32::consts::PI * i as f32 / (fft_size - 1) as f32;
+                    let x = std::f32::consts::PI * i as f32 / (wanted - 1) as f32;
                     x.sin() * x.sin()
                 })
                 .collect();
-            scratch = vec![Complex::new(0.0f32, 0.0); fft_size];
+            self.scratch = vec![Complex::new(0.0f32, 0.0); wanted];
         }
-        let Some(fft) = fft.as_ref() else { continue };
+        self.fft_size
+    }
 
-        let (channels, sample_rate) = {
-            let b = buffer.lock().unwrap();
-            let channels = b.channels;
-            let sample_rate = b.sample_rate;
-            if channels == 0 || sample_rate == 0 || b.samples.len() < channels * fft_size {
-                continue;
-            }
-            channel_data.resize_with(channels, Vec::new);
-            let start = b.samples.len() - channels * fft_size;
-            for (ch, out) in channel_data.iter_mut().enumerate() {
-                out.clear();
-                out.extend(
-                    b.samples
-                        .iter()
-                        .skip(start + ch)
-                        .step_by(channels)
-                        .take(fft_size),
-                );
-            }
-            (channels, sample_rate)
-        };
-
-        let (sens, rear_bias, comms_filter, band_gains, band_muted, faint, ambient, self_filter, session_log) = {
-            let p = params.lock().unwrap();
-            (
-                p.sensitivity,
-                p.rear_bias,
-                p.comms_filter,
-                p.band_gains,
-                p.band_muted,
-                p.faint_boost,
-                p.ambient_filter,
-                p.self_filter,
-                p.session_log,
-            )
-        };
+    /// Analyse one window. `channel_data` holds one `window_len()` slice per
+    /// channel, in WASAPI channel order. Returns `None` when the window is the
+    /// wrong length for this sample rate.
+    pub fn process(
+        &mut self,
+        channel_data: &[Vec<f32>],
+        sample_rate: u32,
+        params: &AnalyzerParams,
+    ) -> Option<AudioFrame> {
+        let channels = channel_data.len();
+        if channels == 0 || sample_rate == 0 {
+            return None;
+        }
+        let fft_size = self.window_len(sample_rate);
+        if channel_data.iter().any(|c| c.len() != fft_size) {
+            return None;
+        }
+        let AnalyzerParams {
+            sensitivity: sens,
+            rear_bias,
+            comms_filter,
+            band_gains,
+            band_muted,
+            faint_boost: faint,
+            ambient_filter: ambient,
+            self_filter,
+            session_log: _,
+        } = *params;
+        let Analyzer {
+            fft,
+            hann,
+            scratch,
+            band_states,
+            center_floor_db,
+            center_smoothed,
+            next_track_id,
+            spectra,
+            spec_c0,
+            spec_c1,
+            prev_power,
+            coh_re,
+            coh_im,
+            coh_ll,
+            coh_rr,
+            vote_w,
+            ..
+        } = self;
+        let fft = fft.as_ref()?;
 
         // --- capture level (pre-analysis) so the UI can prove audio arrives ---
         let mut sum_sq = 0.0f64;
@@ -411,7 +485,7 @@ pub fn run(
             for (i, s) in samples.iter().enumerate() {
                 scratch[i] = Complex::new(s * hann[i], 0.0);
             }
-            fft.process(&mut scratch);
+            fft.process(&mut scratch[..]);
             if ch == 0 {
                 spec_c0.clear();
                 spec_c0.extend_from_slice(&scratch[..nbins]);
@@ -425,12 +499,12 @@ pub fn run(
         }
 
         if prev_power.len() != nbins {
-            prev_power = vec![0.0; nbins];
-            coh_re = vec![0.0; nbins];
-            coh_im = vec![0.0; nbins];
-            coh_ll = vec![1e-12; nbins];
-            coh_rr = vec![1e-12; nbins];
-            vote_w = vec![0.0; nbins];
+            *prev_power = vec![0.0; nbins];
+            *coh_re = vec![0.0; nbins];
+            *coh_im = vec![0.0; nbins];
+            *coh_ll = vec![1e-12; nbins];
+            *coh_rr = vec![1e-12; nbins];
+            *vote_w = vec![0.0; nbins];
         }
 
         let use_coherence = channels >= 2 && spec_c1.len() == nbins;
@@ -499,14 +573,14 @@ pub fn run(
 
         // Center glow level, with its own floor so it behaves like a band.
         let center_db = 10.0 * (center_energy + 1e-12).log10();
-        adapt_floor(&mut center_floor_db, center_db);
-        let center_raw = ((center_db - center_floor_db - gate_db) / 25.0)
+        adapt_floor(center_floor_db, center_db);
+        let center_raw = ((center_db - *center_floor_db - gate_db) / 25.0)
             .clamp(0.0, 1.0)
             .powf(gamma);
-        if center_raw > center_smoothed {
-            center_smoothed = center_raw;
+        if center_raw > *center_smoothed {
+            *center_smoothed = center_raw;
         } else {
-            center_smoothed *= 0.92;
+            *center_smoothed *= 0.92;
         }
 
         // Speaker angle map with rear emphasis applied.
@@ -628,6 +702,14 @@ pub fn run(
                 .sum();
             let db = 10.0 * (total + 1e-12).log10();
             adapt_floor(&mut state.total_floor_db, db);
+            // A real arrival: the band jumps above its recent level AND clears
+            // the detection gate over its noise floor. The reference follows
+            // the level down quickly between hits and up quickly on sustained
+            // sound, so a held tone attacks once rather than repeatedly.
+            let band_attack = db - state.recent_db > BAND_ATTACK_DB
+                && db - state.total_floor_db > band_gate;
+            let k_ref = if db < state.recent_db { 0.3 } else { 0.5 };
+            state.recent_db += (db - state.recent_db) * k_ref;
             let raw_total = ((db - state.total_floor_db - band_gate) / 25.0)
                 .clamp(0.0, 1.0)
                 .powf(gamma);
@@ -673,10 +755,24 @@ pub fn run(
             }
 
             // --- per-bucket adaptive floors -> excess (0..1) ---
+            // Band-wide histogram floor: the typical total energy this band
+            // spreads over all directions.
+            let hist_total: f32 = hist.iter().sum();
+            adapt_floor(&mut state.hist_floor_db, 10.0 * (hist_total + 1e-12).log10());
+            // No bucket's floor may sit below an even share of that, minus a
+            // margin. A quiet direction stays sensitive to a faint arrival, but
+            // an empty bucket can no longer turn noise into a maximal event.
+            let bucket_floor_min = state.hist_floor_db
+                - 10.0 * (NUM_BUCKETS as f32).log10()
+                - BUCKET_FLOOR_MARGIN_DB;
+
             let mut excess = [0.0f32; NUM_BUCKETS];
             for i in 0..NUM_BUCKETS {
-                let bdb = 10.0 * (hist[i] + 1e-12).log10();
+                let env = &mut state.bucket_env[i];
+                *env = hist[i].max(*env * BUCKET_ENV_DECAY);
+                let bdb = 10.0 * (*env + 1e-12).log10();
                 adapt_floor(&mut state.bucket_floors[i], bdb);
+                state.bucket_floors[i] = state.bucket_floors[i].max(bucket_floor_min);
                 excess[i] = ((bdb - state.bucket_floors[i] - band_gate) / 25.0)
                     .clamp(0.0, 1.0)
                     .powf(gamma);
@@ -766,6 +862,7 @@ pub fn run(
             for t in state.tracks.iter_mut() {
                 t.fresh = false;
                 t.age += 1;
+                t.since_onset = t.since_onset.saturating_add(1);
             }
             let mut matched = vec![false; state.tracks.len()];
             for (angle, mut strength, confidence) in chosen {
@@ -791,17 +888,12 @@ pub fn run(
                         let t = &mut state.tracks[i];
                         t.dir_x += (r.sin() - t.dir_x) * 0.4;
                         t.dir_y += (r.cos() - t.dir_y) * 0.4;
+                        t.observed_deg = angle;
                         // Piano-key envelope: attack instantly on a hit, then
                         // fade like a released key. Sustained green sources
-                        // hold longer (scaled by faint boost).
+                        // hold longer (scaled by faint boost). Whether this
+                        // counts as an onset is decided below, from the band.
                         if strength > t.strength {
-                            // Re-onset: a sharp hit on an existing track
-                            // (repeated drum beat, next footstep) counts as a
-                            // fresh distinct sound again.
-                            if strength > t.strength * 1.6 && strength > 0.1 {
-                                t.fresh = true;
-                                t.sharpness = 1.0;
-                            }
                             t.strength = strength;
                         } else {
                             let sustained = t.age > 20;
@@ -814,17 +906,19 @@ pub fn run(
                     None => {
                         if state.tracks.len() < MAX_TRACKS {
                             state.tracks.push(Track {
-                                id: next_track_id,
+                                id: *next_track_id,
                                 dir_x: r.sin(),
                                 dir_y: r.cos(),
                                 strength,
                                 confidence,
-                                fresh: true,
+                                fresh: false,
                                 age: 0,
-                                sharpness: 1.0,
+                                sharpness: 0.0,
                                 proximity: 0.5,
+                                since_onset: ONSET_REFRACTORY,
+                                observed_deg: angle,
                             });
-                            next_track_id = next_track_id.wrapping_add(1).max(1);
+                            *next_track_id = next_track_id.wrapping_add(1).max(1);
                             matched.push(true);
                         }
                     }
@@ -834,6 +928,36 @@ pub fn run(
                 if i < matched.len() && !matched[i] {
                     // Reverb-style fade-out rather than an abrupt cut.
                     t.strength *= 0.90;
+                }
+            }
+
+            // --- onset assignment ---
+            // One real attack in this band becomes one onset, credited to the
+            // strongest direction actually observed this frame.
+            if band_attack {
+                let pick = state
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| {
+                        *i < matched.len()
+                            && matched[*i]
+                            && t.since_onset >= ONSET_REFRACTORY
+                            && t.strength > 0.12
+                    })
+                    .max_by(|(_, a), (_, b)| a.strength.total_cmp(&b.strength))
+                    .map(|(i, _)| i);
+                if let Some(i) = pick {
+                    let t = &mut state.tracks[i];
+                    t.fresh = true;
+                    t.sharpness = 1.0;
+                    t.since_onset = 0;
+                    // A new arrival is best located by where it came from on
+                    // this frame, not by the track's smoothed history, which
+                    // lags toward where the previous sound was.
+                    let r = t.observed_deg.to_radians();
+                    t.dir_x = r.sin();
+                    t.dir_y = r.cos();
                 }
             }
             state.tracks.retain(|t| t.strength > 0.03);
@@ -854,10 +978,10 @@ pub fn run(
                 // Green channel: sustained, faint, directional sound —
                 // ambience-adjacent signals distinct from the transient taps
                 // (band colors). Faint boost widens its net.
-                let subtle = t.age > 20
-                    && t.strength > 0.05
-                    && t.strength < (0.35 + 0.35 * faint)
-                    && t.confidence > 0.3;
+                let subtle = t.age > 30
+                    && t.strength > 0.1
+                    && t.strength < (0.3 + 0.3 * faint)
+                    && t.confidence > 0.35;
                 pulses.push(Pulse {
                     id: t.id,
                     angle: Some(t.angle_deg()),
@@ -983,70 +1107,166 @@ pub fn run(
                         .unwrap_or(false)
             });
 
-        // --- optional session log (JSONL) for offline tuning ---
-        if session_log {
-            if log_writer.is_none() {
-                if let Ok(dir) = app.path().app_config_dir() {
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let path = if log_part == 0 {
-                        dir.join(format!("session-{stamp}.jsonl"))
-                    } else {
-                        dir.join(format!("session-{stamp}-{log_part}.jsonl"))
-                    };
-                    if let Ok(f) = File::create(&path) {
-                        log_writer = Some(BufWriter::new(f));
-                        log_lines = 0;
-                    }
-                }
+
+        Some(AudioFrame {
+            pulses,
+            overall,
+            center: if comms_filter { *center_smoothed } else { 0.0 },
+            rear_alert,
+            channels: channels as u16,
+            surround,
+            input_level,
+            input_db,
+            sample_rate,
+            fft_size: fft_size as u32,
+            band_levels,
+        })
+    }
+}
+
+impl AudioFrame {
+    /// One JSONL session-log line, or `None` when nothing was detected. Shared
+    /// by live recording and offline replay so both produce identical logs.
+    pub fn log_line(&self, t_ms: u64) -> Option<String> {
+        if self.pulses.is_empty() {
+            return None;
+        }
+        Some(
+            serde_json::json!({
+                "t": t_ms,
+                "rate": self.sample_rate,
+                "ch": self.channels,
+                "in": self.input_db,
+                "center": self.center,
+                "pulses": &self.pulses,
+            })
+            .to_string(),
+        )
+    }
+}
+
+/// Session recording to `session-<ms>[-part].jsonl` in the config folder.
+///
+/// The stamp is fixed when recording starts and shared by every rollover part.
+/// It used to be recomputed per file at one-second resolution, so turning
+/// recording off and on within a second truncated the previous session, and a
+/// long session's parts did not share a name.
+struct SessionLog {
+    dir: Option<std::path::PathBuf>,
+    stamp: u128,
+    part: u32,
+    lines: u64,
+    frames: u32,
+    writer: Option<BufWriter<File>>,
+}
+
+impl SessionLog {
+    fn start(app: &AppHandle) -> Self {
+        let dir = app.path().app_config_dir().ok();
+        if let Some(d) = &dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+        SessionLog {
+            dir,
+            stamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            part: 0,
+            lines: 0,
+            frames: 0,
+            writer: None,
+        }
+    }
+
+    fn write(&mut self, frame: &AudioFrame, t_ms: u64) {
+        if self.writer.is_none() {
+            let Some(dir) = &self.dir else { return };
+            let name = if self.part == 0 {
+                format!("session-{}.jsonl", self.stamp)
+            } else {
+                format!("session-{}-{}.jsonl", self.stamp, self.part)
+            };
+            match File::create(dir.join(name)) {
+                Ok(f) => self.writer = Some(BufWriter::new(f)),
+                Err(_) => return,
             }
-            if let Some(w) = log_writer.as_mut() {
-                if !pulses.is_empty() {
-                    let line = serde_json::json!({
-                        "t": log_epoch.elapsed().as_millis() as u64,
-                        "rate": sample_rate,
-                        "ch": channels,
-                        "in": input_db,
-                        "center": center_smoothed,
-                        "pulses": pulses,
-                    });
-                    let _ = writeln!(w, "{line}");
-                    log_lines += 1;
-                }
-                log_frames += 1;
-                if log_frames % 120 == 0 {
-                    let _ = w.flush();
-                }
-                // Roll over instead of growing without bound.
-                if log_lines >= MAX_LOG_LINES {
-                    let _ = w.flush();
-                    log_writer = None;
-                    log_part += 1;
-                }
-            }
-        } else if let Some(mut w) = log_writer.take() {
+        }
+        let Some(w) = self.writer.as_mut() else { return };
+        if let Some(line) = frame.log_line(t_ms) {
+            let _ = writeln!(w, "{line}");
+            self.lines += 1;
+        }
+        self.frames += 1;
+        // ~0.5 s: a crash or force-quit loses at most half a second of data.
+        if self.frames % 30 == 0 {
             let _ = w.flush();
-            log_part = 0;
+        }
+        // Roll over instead of growing without bound.
+        if self.lines >= MAX_LOG_LINES {
+            let _ = w.flush();
+            self.writer = None;
+            self.part += 1;
+            self.lines = 0;
+        }
+    }
+}
+
+impl Drop for SessionLog {
+    fn drop(&mut self) {
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+        }
+    }
+}
+
+pub fn run(
+    app: AppHandle,
+    buffer: Arc<Mutex<CaptureBuffer>>,
+    params: Arc<Mutex<AnalyzerParams>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut analyzer = Analyzer::new();
+    let mut channel_data: Vec<Vec<f32>> = Vec::new();
+    let mut session: Option<SessionLog> = None;
+    let epoch = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(16));
+
+        let sample_rate = {
+            let b = buffer.lock().unwrap();
+            let channels = b.channels;
+            if channels == 0 || b.sample_rate == 0 {
+                continue;
+            }
+            let window = analyzer.window_len(b.sample_rate);
+            if b.samples.len() < channels * window {
+                continue;
+            }
+            channel_data.resize_with(channels, Vec::new);
+            let start = b.samples.len() - channels * window;
+            for (ch, out) in channel_data.iter_mut().enumerate() {
+                out.clear();
+                out.extend(b.samples.iter().skip(start + ch).step_by(channels).take(window));
+            }
+            b.sample_rate
+        };
+
+        let p = params.lock().unwrap().clone();
+        let Some(frame) = analyzer.process(&channel_data, sample_rate, &p) else {
+            continue;
+        };
+
+        if p.session_log {
+            session
+                .get_or_insert_with(|| SessionLog::start(&app))
+                .write(&frame, epoch.elapsed().as_millis() as u64);
+        } else {
+            // Dropping flushes and closes; the next recording gets a new stamp.
+            session = None;
         }
 
-        let _ = app.emit(
-            "audio-frame",
-            AudioFrame {
-                pulses,
-                overall,
-                center: if comms_filter { center_smoothed } else { 0.0 },
-                rear_alert,
-                channels: channels as u16,
-                surround,
-                input_level,
-                input_db,
-                sample_rate,
-                fft_size: fft_size as u32,
-                band_levels,
-            },
-        );
+        let _ = app.emit("audio-frame", frame);
     }
 }

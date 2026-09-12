@@ -1,4 +1,4 @@
-mod analyzer;
+pub mod analyzer;
 mod audio;
 mod settings;
 
