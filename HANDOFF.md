@@ -95,6 +95,8 @@ Use the tuning harness below.
     observation, not its smoothed history. The old per-track re-attack rule
     compared strength with a decaying display envelope. 71% of onsets were false
     re-attacks, and the onset stream matched real transients at chance level.
+    The attack reference is primed from the first frame; starting it at digital
+    silence put a phantom onset on screen whenever capture started.
 11. **Self filter.** Within ±25° of front and strength > 0.75 → ×(1 − self·0.8).
 12. **Cross-band spill veto** (another band within 20° at >2.2×; muted bands never
     veto), then **consensus** snaps pulses within 30° onto one bearing.
@@ -136,17 +138,17 @@ Corpus: 24 stereo clips (20 min) of PUBG gameplay, 2,399 reference transients,
 
 | Metric | Before | After |
 | --- | --- | --- |
-| Onsets per minute | 331.3 | 135.4 |
-| Onsets matching a real transient | 48.1% | 74.8% |
-| Recall above chance (lift) | 3.6% | 25.6% |
+| Onsets per minute | 331.3 | 134.6 |
+| Onsets matching a real transient | 48.1% | 75.2% |
+| Recall above chance (lift) | 3.6% | 25.8% |
 | Median bearing error | 45.3° | 9.9° |
 | Bearings within ±7.5° | 11.4% | 40.6% |
-| Bearings within ±15° | 22.1% | 63.1% |
+| Bearings within ±15° | 22.1% | 63.0% |
 | Distinct bearings per frame | 3.73 | 2.45 |
 | Median spread of simultaneous marks | 129.6° | 69.1° |
 | Track wobble p90 | 15.4°/frame | 9.7°/frame |
 
-Raw faint and LF-only recall read lower after (89.6→84.8%, 88.1→75.5%). The
+Raw faint and LF-only recall read lower after (89.6→84.7%, 88.1→75.5%). The
 before figures ride on a detector firing at near-chance, so compare lift.
 
 Measured variants that were **not** kept:

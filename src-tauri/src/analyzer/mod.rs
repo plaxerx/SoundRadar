@@ -195,6 +195,11 @@ struct BandState {
     bucket_env: [f32; NUM_BUCKETS],
     /// Recent band level (dB) that an attack must rise above.
     recent_db: f32,
+    /// False until the first frame has set `recent_db`. Without priming, the
+    /// reference starts at digital silence and the first frame of ordinary
+    /// background noise registers as a huge attack: a phantom contact every
+    /// time capture starts or the device changes.
+    primed: bool,
     tracks: Vec<Track>,
 }
 
@@ -207,6 +212,7 @@ impl BandState {
             hist_floor_db: FLOOR_MIN_DB,
             bucket_env: [0.0; NUM_BUCKETS],
             recent_db: FLOOR_MIN_DB,
+            primed: false,
             tracks: Vec::new(),
         }
     }
@@ -706,6 +712,10 @@ impl Analyzer {
             // the detection gate over its noise floor. The reference follows
             // the level down quickly between hits and up quickly on sustained
             // sound, so a held tone attacks once rather than repeatedly.
+            if !state.primed {
+                state.recent_db = db;
+                state.primed = true;
+            }
             let band_attack = db - state.recent_db > BAND_ATTACK_DB
                 && db - state.total_floor_db > band_gate;
             let k_ref = if db < state.recent_db { 0.3 } else { 0.5 };

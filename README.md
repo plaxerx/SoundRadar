@@ -90,10 +90,10 @@ exact same DSP the app runs.
 | --- | --- | --- |
 | Median bearing error | 45.3° | **9.9°** |
 | Bearings within ±7.5° (a 1/24-circle mark) | 11.4% | **40.6%** |
-| Bearings within ±15° | 22.1% | **63.1%** |
+| Bearings within ±15° | 22.1% | **63.0%** |
 | Detections per minute | 331 | **135** |
 | Detections matching a real sound | 48% | **75%** |
-| Detection above chance | 3.6% | **25.6%** |
+| Detection above chance | 3.6% | **25.8%** |
 | Distinct bearings shown at once | 3.7 | **2.5** |
 
 What these numbers do **not** show:
