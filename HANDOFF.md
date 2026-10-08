@@ -68,6 +68,11 @@ Use the tuning harness below.
 1. **Capture.** Interleaved f32 ring buffer, ~170 ms. The capture loop reopens
    the stream when cpal reports an error, and in Auto mode when Windows' default
    output changes (checked every 2 s). Both used to require an app restart.
+   WASAPI loopback delivers **no packets** while nothing plays, so the buffer
+   counts samples written. After 200 ms without new samples the analyzer emits
+   idle frames (silent level, no pulses) and leaves DSP state untouched.
+   Re-analysing the frozen last window used to pin the meters at the last level,
+   so NO AUDIO never appeared and the final sound lingered.
 2. **Window.** ~60 analyses/s over the newest window. FFT size scales with sample
    rate (`fft_size_for`, ~43 ms): 2048 at 48 kHz, 4096 at 96 kHz.
 3. **Per-bin direction**, computed once and shared: stereo `pan · 90`, or a
@@ -170,6 +175,23 @@ Measured variants that were **not** kept:
 - Confidence does not predict bearing error on this data, so it is not
   displayed.
 
+### Regression check for 0.2.0-alpha.1
+
+The clip folder was resampled (24 clips, 24.4 min, 2,946 transients, partly
+different clips). Median bearing error 9.8°, within ±7.5° 41.0%, within ±15°
+60.6%, lift 26.2%, precision 73.1%, 135.4 onsets/min. That is in line with
+the table above.
+
+## Robustness
+
+- The analyzer thread runs under `catch_unwind` (`audio::Engine::start`) and
+  restarts after 1 s with fresh state. Release builds use `panic = unwind`;
+  switching to `abort` would disable this.
+- A panic hook (`install_crash_log` in `lib.rs`) appends each panic, with
+  version and thread name, to `crash.log` in the config folder.
+- `audio::lock` recovers poisoned mutexes so a panic in one thread cannot
+  cascade into the audio callback.
+
 ## Persistence
 
 - `settings.json` — full settings. BOM-tolerant reads; a hand edit in Notepad
@@ -190,5 +212,6 @@ Measured variants that were **not** kept:
    would replace heuristic centre routing with true voice-chat exclusion.
 4. In stereo a dead-ahead game sound is indistinguishable from centred music.
 5. "Premium" rear alert is a plain toggle; there is no licensing.
-6. No installer (`bundle.active = false`) or update path.
-7. The analyzer thread has no supervisor; the UI shows NO CAPTURE if it dies.
+6. No installer (`bundle.active = false`), no code signing and no update path.
+   The alpha ships as a zipped exe. An MSI bundle would need a numeric-only
+   version, since WiX rejects `-alpha` pre-release tags.

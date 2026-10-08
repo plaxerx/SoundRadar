@@ -8,6 +8,9 @@ hearing players get from their headphones.
 The desktop app itself is named **SoundScout**. It is a standalone Windows
 program, not a game plugin or mod.
 
+**Status: closed alpha (`0.2.0-alpha.1`).** Testers: start with
+[`TESTING.md`](TESTING.md).
+
 ## How it works — and what it never does
 
 SoundScout listens to the **Windows audio output**: the same mix your speakers
@@ -68,6 +71,9 @@ low-only rumbles sit out at the rim.
   over exclusive fullscreen.
 - Check the **status card** at the top of Settings first when something looks
   wrong. It shows capture level, channel layout and sample rate.
+- The **Data folder** button opens `%APPDATA%\com.soundscout.accessibility`:
+  settings, session logs, and `crash.log` if the app ever hits an internal
+  error. The analyzer restarts itself after such an error.
 
 ### Controls
 

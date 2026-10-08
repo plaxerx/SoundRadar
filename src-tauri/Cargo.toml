@@ -1,6 +1,6 @@
 [package]
 name = "soundscout"
-version = "0.1.0"
+version = "0.2.0-alpha.1"
 description = "Accessibility sound radar for deaf and hard-of-hearing gamers. Visualizes Windows audio output only."
 edition = "2021"
 

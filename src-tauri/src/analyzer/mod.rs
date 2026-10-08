@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::audio::CaptureBuffer;
+use crate::audio::{lock, CaptureBuffer};
 
 /// Analyzer tuning shared with the UI thread; sliders apply instantly.
 #[derive(Debug, Clone)]
@@ -107,6 +107,8 @@ const MAX_TRACKS: usize = 2;
 const TARGET_WINDOW_S: f32 = 0.0427;
 /// Highest frequency we analyze.
 const MAX_HZ: f32 = 8000.0;
+/// Capture that delivers nothing for this long is treated as silence.
+const STALE_AFTER: Duration = Duration::from_millis(200);
 /// Session logs roll over to a new file after this many lines (~2 hours).
 const MAX_LOG_LINES: u64 = 400_000;
 
@@ -1134,6 +1136,32 @@ impl Analyzer {
     }
 }
 
+impl Analyzer {
+    /// The frame shown while capture delivers nothing. WASAPI loopback stops
+    /// sending packets when no application plays audio, and the ring buffer
+    /// then holds its last ~170 ms forever. Re-analysing that window froze the
+    /// meters at the last level, so the NO AUDIO warning never appeared and
+    /// the final sound before a pause lingered on the radar.
+    ///
+    /// DSP state is left untouched, so the noise floors still fit the game
+    /// when sound resumes.
+    pub fn idle_frame(&mut self, channels: usize, sample_rate: u32) -> AudioFrame {
+        AudioFrame {
+            pulses: Vec::new(),
+            overall: 0.0,
+            center: 0.0,
+            rear_alert: false,
+            channels: channels as u16,
+            surround: channel_angles(channels).is_some(),
+            input_level: 0.0,
+            input_db: -120.0,
+            sample_rate,
+            fft_size: self.window_len(sample_rate) as u32,
+            band_levels: [0.0; 3],
+        }
+    }
+}
+
 impl AudioFrame {
     /// One JSONL session-log line, or `None` when nothing was detected. Shared
     /// by live recording and offline replay so both produce identical logs.
@@ -1240,32 +1268,46 @@ pub fn run(
     let mut channel_data: Vec<Vec<f32>> = Vec::new();
     let mut session: Option<SessionLog> = None;
     let epoch = Instant::now();
+    let mut last_written = u64::MAX;
+    let mut last_progress = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(16));
 
-        let sample_rate = {
-            let b = buffer.lock().unwrap();
+        let (channels, sample_rate, stale) = {
+            let b = lock(&buffer);
             let channels = b.channels;
             if channels == 0 || b.sample_rate == 0 {
                 continue;
             }
-            let window = analyzer.window_len(b.sample_rate);
-            if b.samples.len() < channels * window {
-                continue;
+            if b.written != last_written {
+                last_written = b.written;
+                last_progress = Instant::now();
             }
-            channel_data.resize_with(channels, Vec::new);
-            let start = b.samples.len() - channels * window;
-            for (ch, out) in channel_data.iter_mut().enumerate() {
-                out.clear();
-                out.extend(b.samples.iter().skip(start + ch).step_by(channels).take(window));
+            let stale = last_progress.elapsed() > STALE_AFTER;
+            if !stale {
+                let window = analyzer.window_len(b.sample_rate);
+                if b.samples.len() < channels * window {
+                    continue;
+                }
+                channel_data.resize_with(channels, Vec::new);
+                let start = b.samples.len() - channels * window;
+                for (ch, out) in channel_data.iter_mut().enumerate() {
+                    out.clear();
+                    out.extend(b.samples.iter().skip(start + ch).step_by(channels).take(window));
+                }
             }
-            b.sample_rate
+            (channels, b.sample_rate, stale)
         };
 
-        let p = params.lock().unwrap().clone();
-        let Some(frame) = analyzer.process(&channel_data, sample_rate, &p) else {
-            continue;
+        let p = lock(&params).clone();
+        let frame = if stale {
+            analyzer.idle_frame(channels, sample_rate)
+        } else {
+            let Some(frame) = analyzer.process(&channel_data, sample_rate, &p) else {
+                continue;
+            };
+            frame
         };
 
         if p.session_log {

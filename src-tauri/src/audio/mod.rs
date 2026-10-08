@@ -7,8 +7,9 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tauri::AppHandle;
@@ -21,6 +22,10 @@ pub struct CaptureBuffer {
     pub samples: VecDeque<f32>,
     pub channels: usize,
     pub sample_rate: u32,
+    /// Total samples ever delivered. WASAPI loopback sends nothing at all
+    /// while no application is playing, so an unchanged count is how the
+    /// analyzer tells "silent" apart from "still holding old audio".
+    pub written: u64,
 }
 
 impl CaptureBuffer {
@@ -29,8 +34,15 @@ impl CaptureBuffer {
             samples: VecDeque::new(),
             channels: 0,
             sample_rate: 0,
+            written: 0,
         }
     }
+}
+
+/// Lock that survives a panic on another thread. A poisoned capture buffer
+/// would otherwise take down both the audio callback and the analyzer.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Engine {
@@ -55,10 +67,26 @@ impl Engine {
         });
 
         // Analysis thread: ~60 Hz FFT + direction estimation, emits events.
+        // A panic restarts the analyzer with fresh state after a second. Left
+        // unsupervised, one bad frame left the radar on NO CAPTURE until the
+        // app was restarted. The panic hook in lib.rs records it in crash.log.
         let analyze_stop = stop.clone();
         let analyze_buffer = buffer.clone();
         let analyze = std::thread::spawn(move || {
-            analyzer::run(app, analyze_buffer, params, analyze_stop);
+            while !analyze_stop.load(Ordering::Relaxed) {
+                let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    analyzer::run(
+                        app.clone(),
+                        analyze_buffer.clone(),
+                        params.clone(),
+                        analyze_stop.clone(),
+                    )
+                }));
+                if run.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
         });
 
         Engine {
@@ -119,7 +147,7 @@ fn capture_loop(
         let opened_name = device.name().ok();
 
         {
-            let mut b = buffer.lock().unwrap();
+            let mut b = lock(&buffer);
             b.channels = channels;
             b.sample_rate = sample_rate;
             b.samples.clear();
@@ -133,8 +161,9 @@ fn capture_loop(
         let stream = device.build_input_stream(
             &config.config(),
             move |data: &[f32], _| {
-                let mut b = cb_buffer.lock().unwrap();
+                let mut b = lock(&cb_buffer);
                 b.samples.extend(data.iter().copied());
+                b.written += data.len() as u64;
                 let len = b.samples.len();
                 if len > max_len {
                     b.samples.drain(..len - max_len);

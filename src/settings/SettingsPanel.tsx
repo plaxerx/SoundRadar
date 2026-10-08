@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { Section, Slider, Toggle } from "./Controls";
 import type { AudioStatus } from "../hooks/useAudioFrames";
@@ -31,9 +32,14 @@ export default function SettingsPanel({
   const [presets, setPresets] = useState<(string | null)[]>([null, null, null]);
   const [presetName, setPresetName] = useState("");
   const [toast, setToast] = useState<string | null>(null);
+  const [version, setVersion] = useState("");
   const [open, setOpen] = useState<Set<SectionName>>(
     () => new Set<SectionName>(["detect", "contacts"])
   );
+
+  useEffect(() => {
+    getVersion().then(setVersion).catch(() => {});
+  }, []);
 
   const refreshPresets = () =>
     invoke<(string | null)[]>("list_presets")
@@ -180,9 +186,9 @@ export default function SettingsPanel({
         </div>
         {settings.sessionLog && (
           <p className="hint">
-            Writing every detection to disk. Play normally, switch this off
-            afterwards, then run{" "}
-            <code>node tools/analyze-session.mjs &lt;log&gt;</code>.
+            Writing every detection to disk (no audio is recorded). Play
+            normally, switch this off afterwards, then share the newest{" "}
+            <code>session-….jsonl</code> from the Data folder.
           </p>
         )}
         {!status.surround && status.receiving && status.channels === 2 && (
@@ -500,10 +506,6 @@ export default function SettingsPanel({
           hint="Pushes rear surround channels further behind you so rear cues read as rear."
           onChange={(v) => set("rearBias", v)}
         />
-        <p className="hint">
-          Session recording lives at the top of this panel, next to the capture
-          meter, so it is reachable without hunting for it.
-        </p>
         <div className="preset-row">
           <button className="preset-btn danger" onClick={resetAll}>
             Reset tuning
@@ -521,6 +523,7 @@ export default function SettingsPanel({
         own risk, and SoundScout's authors accept no liability for bans,
         suspensions, or other penalties that may result.
       </p>
+      {version && <p className="version">SoundScout v{version}</p>}
     </div>
   );
 }

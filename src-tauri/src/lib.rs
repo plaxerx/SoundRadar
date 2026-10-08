@@ -2,8 +2,10 @@ pub mod analyzer;
 mod audio;
 mod settings;
 
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, ShortcutState};
 
@@ -197,6 +199,33 @@ fn position_is_visible(window: &tauri::WebviewWindow, x: i32, y: i32) -> bool {
     })
 }
 
+/// Append every panic to `crash.log` in the config folder. Release builds have
+/// no console, so a panic otherwise leaves no trace for a tester to send.
+fn install_crash_log(dir: PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let line = format!(
+            "unix={unix} v{} thread '{thread}': {info}
+",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("crash.log"))
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -241,6 +270,9 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            if let Some(dir) = settings::config_dir(app.handle()) {
+                install_crash_log(dir);
+            }
             let mut loaded = settings::load(app.handle());
             // Reconcile the stored flag with the actual registry state.
             loaded.start_with_windows = settings::autostart_enabled();
