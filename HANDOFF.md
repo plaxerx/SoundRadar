@@ -7,211 +7,145 @@ Working notes for anyone continuing development. The public overview is
 
 - Dev with hot reload: `npm run tauri dev`
 - Release exe: `npm run tauri build -- --no-bundle`
-- Replay tool: `cargo build --release --example replay` (in `src-tauri`)
+- Tests: `cargo test --lib` (in `src-tauri`)
+- Replay: `cargo run --release --example replay -- capture.wav [profile.json] [key=value ...]`
 
-The app must be closed before a release build or the linker fails with
-`Access is denied (os error 5)` on the locked exe.
+Close the app before a release build or the linker fails on the locked exe.
 
-If the repo lives in OneDrive (or any sync folder), put Cargo's target dir
-outside it — sync locking breaks build scripts and would sync gigabytes. Use a
-local, untracked `src-tauri/.cargo/config.toml`:
+Keep Cargo's target dir outside OneDrive with a local, untracked
+`src-tauri/.cargo/config.toml`:
 
 ```toml
 [build]
 target-dir = "C:/path/outside/the/sync/folder/soundscout"
 ```
 
-Sync folders can also lock source files mid-write. A copy over a source file
-has failed silently-looking with *Permission denied*; verify file contents after
-scripted edits.
+Prefer one release build over `tauri dev` for long manual tests: the dev
+watcher relaunches the app on every source save.
 
-## Non-negotiable constraints
+## Constraints
 
-This is an accessibility tool, not a cheat. Never add: game process
-interaction, memory reading, DirectX hooks, network inspection, game-specific
-sound recognition or ML, anti-cheat interaction. Capture is WASAPI loopback of
-the system mix only.
+Accessibility tool, not a cheat. Never add: game process interaction, memory
+reading, DirectX hooks, network inspection, anti-cheat interaction, extraction
+of game files. Capture is WASAPI loopback of an output endpoint only.
 
-## Rule 1: move the gate, never scale the input
-
-Every detection is `level − adaptive_floor − gate`. A constant multiplier on the
-input is absorbed by the floor within about a second. The original sensitivity
-and band-gain sliders scaled energy and had no lasting effect. Controls that
-change how much shows up move the gate in dB:
-
-- sensitivity → `gate_db = 18 − 16 · sensitivity`
-- band weighting → `gate − 20·log10(gain) + BAND_GATE_TRIM[band]`
-
-## Rule 2: measure on real stereo audio, not synthetic signals
-
-A single-source synthetic burst once showed a 0° median bearing spread. On real
-stereo gameplay the same build measured 129.6°. Mono or synthetic tests land all
-energy in one direction bucket and hide exactly the failure modes that matter.
-Use the tuning harness below.
+Game-specific *categorisation* is allowed since 0.3 (owner decision,
+2026-12-05): profiles classify sounds from the audio the player hears, with
+weapon signatures learned from that audio. See `COMPLIANCE.md`.
 
 ## Code layout
 
-- `src-tauri/src/analyzer/mod.rs` — all DSP. `Analyzer::process` is Tauri-free
-  and is called both by the live loop (`run`) and by `examples/replay.rs`.
-  `AudioFrame::log_line` is the single session-log format for both.
-- `src-tauri/src/audio/mod.rs` — WASAPI loopback via cpal, reconnect logic.
-- `src-tauri/src/settings/mod.rs` — settings, tuning presets, autostart.
-- `src-tauri/src/lib.rs` — commands, hotkeys, window persistence.
-- `src/hooks/useAudioFrames.ts` — frame state, contacts, capture status.
-- `src/radar/Radar.tsx` — canvas renderer.
-- `src/settings/` — settings panel and controls.
-- `tools/analyze-session.mjs` — summarise one session log.
-- `tools/tuning/` — corpus builder and scorer.
+- `src-tauri/src/engine/mod.rs` — DSP. Tauri-free; shared by the live loop and
+  `examples/replay.rs`.
+- `src-tauri/src/engine/layout.rs` — speaker layouts by channel count;
+  direction from channel amplitudes; multi-source split.
+- `src-tauri/src/engine/classify.rs` — features, signatures, rules.
+- `src-tauri/src/profile/` — profile model, built-ins (`pubg.json`,
+  `generic.json`, embedded), user copies in `<config>/profiles`.
+- `src-tauri/src/audio/mod.rs` — capture thread, analysis loop, scene
+  emission, recording, learning, channel test.
+- `src-tauri/src/audio/passthrough.rs` — drift-corrected resampling output and
+  downmix.
+- `src-tauri/src/overlay.rs` — edge windows, monitor list, Win32 styles.
+- `src-tauri/src/settings/mod.rs` — `config.json`, window placement, autostart.
+- `src-tauri/src/lib.rs` — commands, tray, hotkeys, crash log.
+- `src/render/border.ts` — border renderer, shared by edge windows and preview.
+- `src/overlay/Overlay.tsx` — one edge strip.
+- `src/settings/` — settings window pages.
 
 ## Signal chain
 
-1. **Capture.** Interleaved f32 ring buffer, ~170 ms. The capture loop reopens
-   the stream when cpal reports an error, and in Auto mode when Windows' default
-   output changes (checked every 2 s). Both used to require an app restart.
-   WASAPI loopback delivers **no packets** while nothing plays, so the buffer
-   counts samples written. After 200 ms without new samples the analyzer emits
-   idle frames (silent level, no pulses) and leaves DSP state untouched.
-   Re-analysing the frozen last window used to pin the meters at the last level,
-   so NO AUDIO never appeared and the final sound lingered.
-2. **Window.** ~60 analyses/s over the newest window. FFT size scales with sample
-   rate (`fft_size_for`, ~43 ms): 2048 at 48 kHz, 4096 at 96 kHz.
-3. **Per-bin direction**, computed once and shared: stereo `pan · 90`, or a
-   surround speaker-vector sum with rear-bias warp.
-4. **Vote weights.** Onset flux × L/R coherence (precedence effect), floor 0.15
-   so steady content barely votes.
-5. **Centre routing**, per bin: correlated, centred bins (voice chat, music) feed
-   the centre glow instead of the histogram.
-6. **Histogram.** 72 buckets of 5°, each with its own adaptive floor, so a loud
-   sound in one direction cannot mask a faint one elsewhere. Two guards:
-   - `BUCKET_FLOOR_MARGIN_DB`: no bucket floor may fall below an even share of
-     the band's typical energy minus 6 dB. Unbounded, empty buckets collapsed to
-     digital silence and the next sliver of energy read as a ~100 dB event.
-   - `BUCKET_ENV_DECAY`: per-bucket peak-hold, instant attack.
-7. **Ambient filter** subtracts the spatial mean; peak gate `0.06 + ambient·0.18`.
-8. **Peaks.** Max `MAX_TRACKS` (2) per band, ≥30° apart. Sidelobe rejection
-   drops a peak under half of a stronger one within 55°. Sorting uses
-   `total_cmp`, since NaN would otherwise panic the thread.
-9. **Tracking** (≤35° match). Piano-key envelope: instant attack, ×0.92/frame
-   decay (sustained ×(0.97 + faint·0.015)).
-10. **Onsets are decided by the band, not the track.** `BAND_ATTACK_DB` (6 dB
-    over the band's recent level, above the gate) marks a real arrival. That
-    arrival goes to the strongest direction observed that frame, subject to
-    `ONSET_REFRACTORY` (~180 ms). The track then snaps its bearing to that frame's
-    observation, not its smoothed history. The old per-track re-attack rule
-    compared strength with a decaying display envelope. 71% of onsets were false
-    re-attacks, and the onset stream matched real transients at chance level.
-    The attack reference is primed from the first frame; starting it at digital
-    silence put a phantom onset on screen whenever capture started.
-11. **Self filter.** Within ±25° of front and strength > 0.75 → ×(1 − self·0.8).
-12. **Cross-band spill veto** (another band within 20° at >2.2×; muted bands never
-    veto), then **consensus** snaps pulses within 30° onto one bearing.
-13. **Green layer** (`subtle`): age > 30 frames, strength 0.1–(0.3 + 0.3·faint),
-    confidence > 0.35. Stricter than before; cut the green share from 39% to 17%
-    and improved faint and distant recall.
-14. **Distance estimate.** Per-bearing HF (2.6–9 kHz) vs LF (40–200 Hz) probes.
-    Air absorbs highs with distance.
-15. **Rear alert.** Faint onsets (0.05–0.45) within ±60° of rear, surround only.
-16. **Session log.** `session-<ms>[-part].jsonl`, flushed every ~0.5 s, one stamp
-    per recording shared by rollover parts. Seconds-resolution stamps used to
-    let a quick off/on truncate the previous session.
+1. **Capture.** cpal 0.18 loopback on the monitored endpoint → queue (1 s cap)
+   → analysis thread; plus a passthrough ring (500 ms cap) when enabled.
+   Reopens on stream error and, in default mode, when Windows' default output
+   changes. Silence (no packets) is fed as zeros in real time, capped at 250 ms
+   per step.
+2. **Hop 10 ms, Hann window ~21 ms** (1024 @ 48 kHz) per channel, folded into
+   24 log bands 80 Hz–16 kHz, scaled so a full-scale sine reads ~0 dB.
+3. **Onset per band:** level summed over directional channels vs. a ~25 ms
+   smoothed reference (`attack`) and vs. a slow floor (`gate`, rises 1.5 dB/s,
+   falls fast). Sensitivity moves both thresholds (rule from 0.2: move the gate,
+   never scale the input; the floor absorbs any gain).
+4. **Direction per band** from the per-channel *rise* (new energy only).
+   `Layout::directions` splits speaker peaks > 65° apart into separate sounds,
+   so simultaneous sounds survive; peaks closer than that are one sound (FL+FR
+   with a silent centre is straight ahead, which PUBG does). Within a group,
+   amplitude vector sum inverts VBAP exactly for a two-speaker pan.
+5. **Clustering** bands within 30°; clusters within 35° of an event started
+   ≤ 3 hops ago merge into it.
+6. **Tail suppression:** weak (< 14 dB attack), narrow (≤ 4 bands) onsets
+   within 1 s of a louder sound from the same direction are dropped. Fixed the
+   explosion tail re-triggering.
+7. **Provisional class** from the first hop (decay conditions pass,
+   signatures skipped), light shows at once; **final class** after
+   `classifyMs` (default 60 ms) from direction-weighted channel spectra.
+8. **Tracking:** hits within 22° and 1.5 s refresh one light; hold, then fade
+   (per-category hold scale).
+9. **Own-sound filter:** loud and centred/diffuse; hidden when `hideOwn > 0`.
+10. **Sustained layer:** non-onset energy ≥ 6 dB over floor, direction from
+    channel amplitudes, smoothed into 72 sectors.
 
-## Tuning harness
+Stereo is supported (VBAP at ±45° stretched to ±90°) but has no rear.
 
-```bash
-# 1. Build an evaluation corpus from recorded clips (needs ffmpeg + numpy).
-python tools/tuning/build_corpus.py "<clips folder>" --after 2026-06-23 --max 24
-# 2. Build the replay tool, then score the current analyzer.
-python tools/tuning/evaluate.py my-run
-# 3. Parameter overrides without recompiling.
-python tools/tuning/evaluate.py sens65 sensitivity=0.65
-```
+## Border renderer
 
-The corpus holds only clips with real stereo width. `build_corpus.py` records
-reference transients with an onset detector independent of SoundScout's DSP. It
-also records each transient's broadband stereo pan as a bearing reference.
-`evaluate.py` reports precision, recall and lift above chance, faint and LF-only
-recall, bearing error, and clutter.
+Each texel computes its angle from its monitor position (square-normalised ray
+from the centre) and its distance to the nearest enabled edge. Per frame a
+720-bin angle LUT is built from the sources; texels look it up. Four edge
+windows therefore join seamlessly, and the preview uses the same code. Edge
+windows: transparent, undecorated, topmost, `focusable(false)`,
+`set_ignore_cursor_events(true)`, plus `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
+Do **not** add `WS_EX_LAYERED` by hand: tao manages it with the
+cursor-events call, and a bare layered style can stop WebView2 drawing.
+Topmost is re-asserted every 3 s.
 
-**Lift is the recall number that matters.** Chance is the same onset stream
-scored against time-shifted transients. A detector that fires constantly shows
-high raw recall and ~zero lift.
+## Verified so far (2026-12-05)
 
-### Result of the final tuning pass
+- 9 unit tests: VBAP inversion, front-without-centre, stereo pans, diffuse
+  flag, multi-source split, panned bursts located within 6°, simultaneous
+  sounds separated, silence → nothing, built-in profiles reference valid
+  categories and features.
+- Synthetic 7.1 clip (6 gunshots around the circle, 6 footsteps at 135°, an
+  explosion, a simultaneous gunshot + footstep): 15/15 sounds found, every
+  angle within 1°, every category correct.
+- Release build on the dev machine: settings window, test pattern on all four
+  edges, ~40 MB, low CPU, clean quit.
 
-Corpus: 24 stereo clips (20 min) of PUBG gameplay, 2,399 reference transients,
-1,822 scored bearings. Same corpus and scorer before and after:
+## Not yet verified
 
-| Metric | Before | After |
-| --- | --- | --- |
-| Onsets per minute | 331.3 | 134.6 |
-| Onsets matching a real transient | 48.1% | 75.2% |
-| Recall above chance (lift) | 3.6% | 25.8% |
-| Median bearing error | 45.3° | 9.9° |
-| Bearings within ±7.5° | 11.4% | 40.6% |
-| Bearings within ±15° | 22.1% | 63.0% |
-| Distinct bearings per frame | 3.73 | 2.45 |
-| Median spread of simultaneous marks | 129.6° | 69.1° |
-| Track wobble p90 | 15.4°/frame | 9.7°/frame |
+- **Real PUBG 7.1 audio.** Rules are first-pass guesses; record a session and
+  tune with replay.
+- Passthrough over a long session (drift, dropouts) and the channel test on a
+  real VB-Cable 7.1 setup.
+- Multi-monitor placement with mixed DPI.
+- Whether cpal 0.18's channel order matches each endpoint's channel mask in
+  every configuration (5.1 "side" vs "back" both map to ±110°, which is fine).
 
-Raw faint and LF-only recall read lower after (89.6→84.7%, 88.1→75.5%). The
-before figures ride on a detector firing at near-chance, so compare lift.
+## Incidents
 
-Measured variants that were **not** kept:
-
-- Stereo edge stretch: within ±7.5° only +0.6 pts, and spread widened.
-- Sensitivity 0.65–0.8: about +2 pts distant recall, but worse bearing error
-  and precision. Default stays 0.5.
-
-### What the data does not establish
-
-- **Surround is not validated.** The recordings are stereo. The histogram-floor,
-  onset and consensus changes are channel-agnostic, but the surround mapping
-  itself has not been scored against real audio.
-- **No footstep ground truth.** References are generic transients. Bearing
-  accuracy is dominated by centred events (73%), largely the player's own
-  gunfire.
-- Earlier clips were effectively mono (side channel ~25 dB below mid) and are
-  unusable for direction. Newer ones carry 2–15 dB of stereo width.
-- Confidence does not predict bearing error on this data, so it is not
-  displayed.
-
-### Regression check for 0.2.0-alpha.1
-
-The clip folder was resampled (24 clips, 24.4 min, 2,946 transients, partly
-different clips). Median bearing error 9.8°, within ±7.5° 41.0%, within ±15°
-60.6%, lift 26.2%, precision 73.1%, 135.4 onsets/min. That is in line with
-the table above.
-
-## Robustness
-
-- The analyzer thread runs under `catch_unwind` (`audio::Engine::start`) and
-  restarts after 1 s with fresh state. Release builds use `panic = unwind`;
-  switching to `abort` would disable this.
-- A panic hook (`install_crash_log` in `lib.rs`) appends each panic, with
-  version and thread name, to `crash.log` in the config folder.
-- `audio::lock` recovers poisoned mutexes so a panic in one thread cannot
-  cascade into the audio callback.
-
-## Persistence
-
-- `settings.json` — full settings. BOM-tolerant reads; a hand edit in Notepad
-  used to silently reset everything.
-- `window.json` — position, saved on move (throttled) and close, validated
-  against current monitors.
-- `presets.json` — tuning-only presets with names.
-- Start with Windows — per-user Run key via `reg.exe`.
+- 2026-12-05: every WASAPI stream on the dev machine failed (cpal 0.16:
+  "configuration not supported"; raw `IAudioClient::Initialize`:
+  `E_HANDLE`), and the machine later froze and needed a reboot. After the
+  reboot, raw WASAPI and cpal 0.18 both work. The audio stack itself was
+  wedged; no SoundScout code path was found that could cause that, but two
+  hardening fixes went in: the silence feed is capped (an uncapped gap after a
+  long stall could allocate minutes of zeros at once), and the manual
+  `WS_EX_LAYERED` was removed. cpal was upgraded 0.16 → 0.18.
 
 ## Open items
 
-1. Valorant: borderless windowed was ruled out. Check the status card during a
-   match. A live meter with a blank radar means filtering; a flat meter means
-   capture gets nothing. Also confirm the output device wasn't switched (Auto
-   now follows default-device changes).
-2. Validate the surround path against real 5.1/7.1 recordings.
-3. Per-app loopback exclusion (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`)
-   would replace heuristic centre routing with true voice-chat exclusion.
-4. In stereo a dead-ahead game sound is indistinguishable from centred music.
-5. "Premium" rear alert is a plain toggle; there is no licensing.
-6. No installer (`bundle.active = false`), no code signing and no update path.
-   The alpha ships as a zipped exe. An MSI bundle would need a numeric-only
-   version, since WiX rejects `-alpha` pre-release tags.
+1. Tune PUBG rules on recorded 7.1 gameplay; ship near/far default guidance.
+2. Our own virtual 7.1 driver (no third-party cable). Needs WDK, an EV code
+   signing certificate and Microsoft attestation signing; a large project.
+3. Per-edge weighting when an edge is disabled (rear sounds currently only
+   spill onto the corners with the bottom edge off).
+4. Installer, code signing, update path (`bundle.active = false`).
+
+## Prior art note
+
+Audio Radar (US 12,300,093 B2, "Visual feedback system and display
+assembly") uses physical light bars around a display driven by a 7.1 source.
+From the claim summary we could read, the claims centre on light sources in a
+housing around the display panel. SoundScout draws only on-screen and uses no
+light hardware. This is an engineering note, not a legal opinion; get the
+claims reviewed by a patent attorney before distributing commercially.

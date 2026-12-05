@@ -1,281 +1,191 @@
+//! Persistent settings (`config.json`), settings-window placement
+//! (`settings-window.json`) and start-with-Windows.
+
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use crate::audio::AudioConfig;
+use crate::engine::EngineParams;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    pub device: Option<String>,
+    // --- audio routing ---
+    /// Device to analyse. `None` follows Windows' default output.
+    pub capture_device: Option<String>,
+    pub passthrough_enabled: bool,
+    pub passthrough_device: Option<String>,
+    /// 0–2.
+    pub passthrough_volume: f32,
+    pub passthrough_buffer_ms: u32,
+
+    // --- border overlay ---
+    pub overlay_enabled: bool,
+    /// Monitor id from `list_monitors`; `None` = primary.
+    pub monitor: Option<String>,
+    /// Thickness of the lit border, physical pixels.
+    pub depth_px: u32,
+    /// 0–1 overall brightness.
+    pub intensity: f32,
+    /// Width of one sound's glow along the border, in degrees of direction.
+    pub spread_deg: f32,
+    /// 0 = hard band, 1 = long soft falloff into the screen.
+    pub softness: f32,
+    /// Louder sounds reach deeper into the border.
+    pub dynamic_depth: bool,
+    /// Faint always-on outline so the border position is visible (0–0.3).
+    pub idle_glow: f32,
+    pub edge_top: bool,
+    pub edge_bottom: bool,
+    pub edge_left: bool,
+    pub edge_right: bool,
+    pub hold_ms: u32,
+    pub fade_ms: u32,
+    /// Show only the N highest-priority sounds; 0 = all.
+    pub max_sources: u32,
+    pub sustained_layer: bool,
+    /// 0–1.5.
+    pub sustained_gain: f32,
+
+    // --- detection ---
     pub sensitivity: f32,
-    pub rear_bias: f32,
-    pub comms_filter: bool,
-    pub low_gain: f32,
-    pub mid_gain: f32,
-    pub high_gain: f32,
-    pub faint_boost: f32,
-    pub ambient_filter: f32,
-    pub self_filter: f32,
-    pub arc_width: f32,
-    pub rear_alert: bool,
-    pub display_mode: String,
-    pub contact_hold_ms: u32,
-    pub bearing_readout: bool,
-    pub transient_focus: f32,
-    pub proximity_rings: bool,
-    pub session_log: bool,
-    pub low_muted: bool,
-    pub mid_muted: bool,
-    pub high_muted: bool,
-    pub radar_size: u32,
-    pub opacity: f32,
-    pub always_on_top: bool,
-    pub click_through: bool,
+    pub hide_own: f32,
+    pub classify_ms: u32,
+    pub profile: String,
+
+    // --- app ---
     pub start_with_windows: bool,
-    pub theme: String,
-    pub high_contrast: bool,
-    pub palette: String,
-    /// Used when `palette == "custom"`.
-    pub color_low: String,
-    pub color_mid: String,
-    pub color_high: String,
-    pub color_smart: String,
-    pub ui_scale: f32,
+    pub start_minimized: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            device: None,
+            capture_device: None,
+            passthrough_enabled: false,
+            passthrough_device: None,
+            passthrough_volume: 1.0,
+            passthrough_buffer_ms: 25,
+            overlay_enabled: true,
+            monitor: None,
+            depth_px: 48,
+            intensity: 0.85,
+            spread_deg: 28.0,
+            softness: 0.6,
+            dynamic_depth: true,
+            idle_glow: 0.0,
+            edge_top: true,
+            edge_bottom: true,
+            edge_left: true,
+            edge_right: true,
+            hold_ms: 450,
+            fade_ms: 900,
+            max_sources: 0,
+            sustained_layer: true,
+            sustained_gain: 0.8,
             sensitivity: 0.5,
-            rear_bias: 0.5,
-            comms_filter: true,
-            low_gain: 1.0,
-            mid_gain: 1.0,
-            high_gain: 1.0,
-            faint_boost: 0.35,
-            ambient_filter: 0.6,
-            self_filter: 0.4,
-            arc_width: 0.28,
-            rear_alert: true,
-            display_mode: "wedges".into(),
-            contact_hold_ms: 4000,
-            bearing_readout: true,
-            transient_focus: 0.75,
-            proximity_rings: true,
-            session_log: false,
-            low_muted: false,
-            mid_muted: false,
-            high_muted: false,
-            radar_size: 350,
-            opacity: 1.0,
-            always_on_top: true,
-            click_through: false,
+            hide_own: 0.5,
+            classify_ms: 60,
+            profile: "pubg".into(),
             start_with_windows: false,
-            theme: "dark".into(),
-            high_contrast: false,
-            palette: "default".into(),
-            color_low: "#ff8c42".into(),
-            color_mid: "#ffd166".into(),
-            color_high: "#4cc9f0".into(),
-            color_smart: "#3dd68c".into(),
-            ui_scale: 1.0,
+            start_minimized: false,
         }
     }
 }
 
-/// The subset of settings a preset captures.
-///
-/// Presets used to snapshot the *whole* settings object, so loading one would
-/// resize your window, change your theme, and could even flip click-through on
-/// mid-game. A preset is a tuning profile ("Sneak", "Vehicle") — window and
-/// appearance preferences are personal and stay put.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TuningPreset {
-    pub name: String,
-    pub sensitivity: f32,
-    pub rear_bias: f32,
-    pub comms_filter: bool,
-    pub low_gain: f32,
-    pub mid_gain: f32,
-    pub high_gain: f32,
-    pub faint_boost: f32,
-    pub ambient_filter: f32,
-    pub self_filter: f32,
-    pub arc_width: f32,
-    pub rear_alert: bool,
-    pub display_mode: String,
-    pub contact_hold_ms: u32,
-    pub transient_focus: f32,
-    pub low_muted: bool,
-    pub mid_muted: bool,
-    pub high_muted: bool,
-}
-
-impl Default for TuningPreset {
-    fn default() -> Self {
-        let s = Settings::default();
-        TuningPreset {
-            name: String::new(),
-            sensitivity: s.sensitivity,
-            rear_bias: s.rear_bias,
-            comms_filter: s.comms_filter,
-            low_gain: s.low_gain,
-            mid_gain: s.mid_gain,
-            high_gain: s.high_gain,
-            faint_boost: s.faint_boost,
-            ambient_filter: s.ambient_filter,
-            self_filter: s.self_filter,
-            arc_width: s.arc_width,
-            rear_alert: s.rear_alert,
-            display_mode: s.display_mode,
-            contact_hold_ms: s.contact_hold_ms,
-            transient_focus: s.transient_focus,
-            low_muted: s.low_muted,
-            mid_muted: s.mid_muted,
-            high_muted: s.high_muted,
-        }
-    }
-}
-
-impl TuningPreset {
-    pub fn capture(name: String, s: &Settings) -> Self {
-        TuningPreset {
-            name,
-            sensitivity: s.sensitivity,
-            rear_bias: s.rear_bias,
-            comms_filter: s.comms_filter,
-            low_gain: s.low_gain,
-            mid_gain: s.mid_gain,
-            high_gain: s.high_gain,
-            faint_boost: s.faint_boost,
-            ambient_filter: s.ambient_filter,
-            self_filter: s.self_filter,
-            arc_width: s.arc_width,
-            rear_alert: s.rear_alert,
-            display_mode: s.display_mode.clone(),
-            contact_hold_ms: s.contact_hold_ms,
-            transient_focus: s.transient_focus,
-            low_muted: s.low_muted,
-            mid_muted: s.mid_muted,
-            high_muted: s.high_muted,
+impl Settings {
+    pub fn audio_config(&self) -> AudioConfig {
+        AudioConfig {
+            capture_device: self.capture_device.clone(),
+            passthrough_device: if self.passthrough_enabled {
+                self.passthrough_device.clone()
+            } else {
+                None
+            },
+            passthrough_buffer_ms: self.passthrough_buffer_ms,
         }
     }
 
-    pub fn apply_to(&self, s: &mut Settings) {
-        s.sensitivity = self.sensitivity;
-        s.rear_bias = self.rear_bias;
-        s.comms_filter = self.comms_filter;
-        s.low_gain = self.low_gain;
-        s.mid_gain = self.mid_gain;
-        s.high_gain = self.high_gain;
-        s.faint_boost = self.faint_boost;
-        s.ambient_filter = self.ambient_filter;
-        s.self_filter = self.self_filter;
-        s.arc_width = self.arc_width;
-        s.rear_alert = self.rear_alert;
-        s.display_mode = self.display_mode.clone();
-        s.contact_hold_ms = self.contact_hold_ms;
-        s.transient_focus = self.transient_focus;
-        s.low_muted = self.low_muted;
-        s.mid_muted = self.mid_muted;
-        s.high_muted = self.high_muted;
+    pub fn engine_params(&self) -> EngineParams {
+        EngineParams {
+            sensitivity: self.sensitivity.clamp(0.0, 1.0),
+            hide_own: self.hide_own.clamp(0.0, 1.0),
+            hold_ms: self.hold_ms as f32,
+            fade_ms: self.fade_ms as f32,
+            max_sources: self.max_sources as usize,
+            sustained: self.sustained_layer,
+            classify_ms: self.classify_ms as f32,
+        }
     }
-}
 
-fn config_path(app: &AppHandle, file: &str) -> Option<PathBuf> {
-    Some(app.path().app_config_dir().ok()?.join(file))
-}
-
-fn write_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    /// Settings that change where/how big the overlay windows are.
+    pub fn overlay_geometry_eq(&self, o: &Settings) -> bool {
+        self.overlay_enabled == o.overlay_enabled
+            && self.monitor == o.monitor
+            && self.depth_px == o.depth_px
+            && self.edge_top == o.edge_top
+            && self.edge_bottom == o.edge_bottom
+            && self.edge_left == o.edge_left
+            && self.edge_right == o.edge_right
     }
-    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
-}
-
-/// Read and parse a config file, tolerating a UTF-8 BOM.
-///
-/// Notepad and PowerShell's `Set-Content -Encoding utf8` both prepend a BOM,
-/// which `serde_json` rejects — so hand-editing a config file used to silently
-/// reset every setting to its default with no error anywhere.
-fn read_json<T: for<'de> Deserialize<'de>>(path: PathBuf) -> Option<T> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
-}
-
-pub fn load(app: &AppHandle) -> Settings {
-    config_path(app, "settings.json")
-        .and_then(read_json)
-        .unwrap_or_default()
-}
-
-pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    let path = config_path(app, "settings.json").ok_or("no config dir")?;
-    write_json(&path, settings)
 }
 
 pub fn config_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok()
 }
 
-// --- window position persistence (separate file so the frontend's settings
-// round-trip can never clobber it) ---
-
-#[derive(Serialize, Deserialize)]
-struct WindowPos {
-    x: i32,
-    y: i32,
+fn config_path(app: &AppHandle, file: &str) -> Option<PathBuf> {
+    config_dir(app).map(|d| d.join(file))
 }
 
-pub fn load_window(app: &AppHandle) -> Option<(i32, i32)> {
-    let p: WindowPos = read_json(config_path(app, "window.json")?)?;
-    Some((p.x, p.y))
+fn write_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
 }
 
-pub fn save_window(app: &AppHandle, x: i32, y: i32) {
-    if let Some(path) = config_path(app, "window.json") {
-        let _ = write_json(&path, &WindowPos { x, y });
+/// Read and parse a config file, tolerating a UTF-8 BOM (Notepad and
+/// PowerShell's `Set-Content -Encoding utf8` both add one).
+fn read_json<T: for<'de> Deserialize<'de>>(path: PathBuf) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+pub fn load(app: &AppHandle) -> Settings {
+    config_path(app, "config.json")
+        .and_then(read_json)
+        .unwrap_or_default()
+}
+
+pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let path = config_path(app, "config.json").ok_or("no config dir")?;
+    write_json(&path, settings)
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct WindowState {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+pub fn load_window(app: &AppHandle) -> Option<WindowState> {
+    read_json(config_path(app, "settings-window.json")?)
+}
+
+pub fn save_window(app: &AppHandle, w: &WindowState) {
+    if let Some(path) = config_path(app, "settings-window.json") {
+        let _ = write_json(&path, w);
     }
 }
 
-// --- preset slots (3), loadable via Ctrl+Alt+1/2/3 ---
-
-fn read_presets(app: &AppHandle) -> Vec<Option<TuningPreset>> {
-    let loaded: Option<Vec<Option<TuningPreset>>> = config_path(app, "presets.json").and_then(read_json);
-    let mut v = loaded.unwrap_or_default();
-    v.resize_with(3, || None);
-    v
-}
-
-/// Slot names/emptiness for the settings UI.
-pub fn preset_names(app: &AppHandle) -> Vec<Option<String>> {
-    read_presets(app)
-        .into_iter()
-        .map(|p| p.map(|p| p.name))
-        .collect()
-}
-
-pub fn load_preset(app: &AppHandle, slot: usize) -> Option<TuningPreset> {
-    read_presets(app).into_iter().nth(slot).flatten()
-}
-
-pub fn save_preset(app: &AppHandle, slot: usize, preset: TuningPreset) -> Result<(), String> {
-    let mut presets = read_presets(app);
-    if slot >= presets.len() {
-        return Err("invalid preset slot".into());
-    }
-    presets[slot] = Some(preset);
-    let path = config_path(app, "presets.json").ok_or("no config dir")?;
-    write_json(&path, &presets)
-}
-
-// --- "Start with Windows" via the per-user Run key ---
-//
-// Uses reg.exe rather than pulling in a registry crate; this is a Windows-only
-// application and the call is a single shell-less invocation.
+// --- "Start with Windows" via the per-user Run key (reg.exe, no extra crate) ---
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -297,13 +207,12 @@ fn reg(args: &[&str]) -> Option<std::process::Output> {
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let quoted = format!("\"{}\"", exe.display());
+        let quoted = format!("\"{}\" --minimized", exe.display());
         reg(&["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &quoted, "/f"])
             .filter(|o| o.status.success())
             .map(|_| ())
             .ok_or_else(|| "failed to write autostart entry".to_string())
     } else {
-        // Deleting a missing value returns a non-zero status; that is fine.
         reg(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
         Ok(())
     }

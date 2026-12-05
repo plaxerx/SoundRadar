@@ -1,20 +1,30 @@
 # SoundScout — Anti-Cheat Compliance Review
 
-*Reviewed 2026-07-18 against publicly available PUBG (Krafton) and Valorant
+*Reviewed 2026-07-18, updated 2026-12-05 for the 0.3 rebuild, against publicly available PUBG (Krafton) and Valorant
 (Riot Games) policies. This is a good-faith engineering review, not legal
 advice.*
 
 ## What SoundScout technically is
 
-- Captures the **system audio mix** via WASAPI loopback — the same official
-  Windows API used by OBS and other screen/audio recorders.
+- Captures one **audio output endpoint** via WASAPI loopback, the same
+  official Windows API used by OBS. Since 0.3 the recommended endpoint is a
+  third-party virtual 7.1 device that the player routes the game to with
+  Windows' own per-app output setting; SoundScout then plays the audio on to
+  the headset. It installs no driver of its own.
 - Runs entirely in its own process. It does **not** inject code, open game
-  process handles, read game memory, modify game files, hook DirectX/graphics,
-  intercept network packets, simulate input, or automate any gameplay action.
-- Contains no game-specific logic: no PUBG/Valorant sound signatures, no ML
-  classifiers, no enemy/player identification. It visualizes audio energy and
-  direction generically, with explicit uncertainty (confidence wedges).
-- Renders in a normal, visible desktop window owned by our process.
+  process handles, read game memory, read or extract game files, hook
+  DirectX/graphics, intercept network packets, simulate input, or automate any
+  gameplay action.
+- **Changed in 0.3:** game profiles categorise sounds (footsteps, gunfire,
+  weapon class, explosion) and colour them. Categories come from rules on the
+  sound's spectrum and envelope, and from weapon signatures the player records
+  from the game's own audio (for example in PUBG's Training Mode). This is
+  still a transformation of audio every player hears; hearing players identify
+  weapons by ear the same way. It is, however, a step closer to the
+  "displaying information" language below than 0.2's generic frequency bands,
+  and should be weighed as such.
+- Draws a light border on the edges of the screen in its own click-through
+  windows. It does not alter the game's UI or rendering.
 
 ## PUBG (Krafton)
 
@@ -93,18 +103,19 @@ decides for its own game.
 
 1. **No game interaction, ever** (enforced by design; see constraints in
    README). Nothing to detect, nothing that modifies gameplay.
-2. **Second monitor / windowed placement recommended** rather than a
-   click-through overlay on top of the game — visually indistinguishable
-   from having a hardware audio meter on your desk.
+2. **The border is on-screen but outside the game.** It is comparable to
+   the commercial light bars sold for the same purpose, which sit around the
+   monitor. Players who want zero on-screen elements can put the border on a
+   second monitor beside the game, at the cost of peripheral visibility.
 3. **In-app disclaimer** (Settings panel): accessibility purpose, no intent
    to create competitive advantage, use with online games at your own risk,
    no liability for bans or suspensions.
 4. **Ask for written accommodation**: users who depend on this tool should
    contact publisher support (Krafton / Riot player support) describing their
    hearing accessibility need and this tool's design, and keep the response.
-5. **Honest uncertainty**: confidence wedges, no fake precision, no
-   game-specific sound identification — the tool never claims to know what
-   or who made a sound.
+5. **Honest uncertainty**: categories are estimates from audio alone; the
+   tool never claims to know who made a sound, and it marks unmatched sounds
+   as generic. No game files are read to build profiles.
 
 ## Bottom line
 

@@ -1,155 +1,276 @@
-pub mod analyzer;
+pub mod engine;
+pub mod profile;
+pub mod wav;
+
 mod audio;
+mod overlay;
 mod settings;
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WindowEvent};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent, Wry};
 use tauri_plugin_global_shortcut::{Code, ShortcutState};
 
-use analyzer::AnalyzerParams;
-use audio::Engine;
-use settings::{Settings, TuningPreset};
+use audio::{lock, AudioConfig, AudioSystem, Shared};
+use engine::classify::{summarize, Classifier};
+use profile::{Profile, Signature};
+use settings::{Settings, WindowState};
+
+const SETTINGS_LABEL: &str = "settings";
 
 struct AppState {
     settings: Mutex<Settings>,
-    /// Shared with the analyzer thread so slider changes apply instantly.
-    params: Arc<Mutex<AnalyzerParams>>,
-    engine: Mutex<Option<Engine>>,
-    /// Last observed window position, persisted on move (throttled) and close.
-    window_pos: Mutex<Option<(i32, i32)>>,
-    last_pos_save: Mutex<Instant>,
+    profile: Mutex<Profile>,
+    shared: Arc<Shared>,
+    audio: Mutex<Option<AudioSystem>>,
+    audio_config: Mutex<AudioConfig>,
+    channel_test_busy: Arc<AtomicBool>,
+    config_dir: PathBuf,
+    last_window_save: Mutex<Instant>,
+    overlay_item: Mutex<Option<CheckMenuItem<Wry>>>,
 }
 
-fn restart_engine(app: &AppHandle, state: &AppState) {
-    let device = state.settings.lock().unwrap().device.clone();
-    let mut engine = state.engine.lock().unwrap();
-    if let Some(e) = engine.take() {
-        e.stop();
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn restart_audio(app: &AppHandle, state: &AppState, config: AudioConfig) {
+    let mut audio = lock(&state.audio);
+    if let Some(a) = audio.take() {
+        a.stop();
     }
-    *engine = Some(Engine::start(app.clone(), device, state.params.clone()));
+    *lock(&state.audio_config) = config.clone();
+    *audio = Some(AudioSystem::start(app.clone(), config, state.shared.clone()));
 }
 
-fn apply_window_settings(app: &AppHandle, s: &Settings, resize: bool) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_always_on_top(s.always_on_top);
-        let _ = window.set_ignore_cursor_events(s.click_through);
-        if resize {
-            let _ = window.set_size(LogicalSize::new(s.radar_size, s.radar_size));
+fn set_profile(app: &AppHandle, state: &AppState, p: Profile) {
+    *state
+        .shared
+        .classifier
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Arc::new(Classifier::from_profile(&p));
+    *lock(&state.profile) = p.clone();
+    let _ = app.emit("profile-changed", p);
+}
+
+fn sync_overlay(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<AppState>();
+        let s = lock(&state.settings).clone();
+        overlay::sync(&handle, &s);
+        if let Some((_, g)) = overlay::geometry(&handle, &s) {
+            let _ = handle.emit("overlay-geometry", g);
         }
-    }
+        let item = lock(&state.overlay_item).clone();
+        if let Some(item) = item {
+            let _ = item.set_checked(s.overlay_enabled);
+        }
+    });
 }
 
-fn push_params(state: &AppState, s: &Settings) {
-    let mut p = state.params.lock().unwrap();
-    p.sensitivity = s.sensitivity;
-    p.rear_bias = s.rear_bias;
-    p.comms_filter = s.comms_filter;
-    p.band_gains = [s.low_gain, s.mid_gain, s.high_gain];
-    p.band_muted = [s.low_muted, s.mid_muted, s.high_muted];
-    p.faint_boost = s.faint_boost;
-    p.ambient_filter = s.ambient_filter;
-    p.self_filter = s.self_filter;
-    p.session_log = s.session_log;
-}
-
-/// Store, apply, and persist a full settings object. `notify` broadcasts the
-/// change to the frontend (used when the change originated backend-side, e.g.
-/// a preset hotkey).
-fn apply_and_save(
-    app: &AppHandle,
-    state: &AppState,
-    new: Settings,
-    notify: bool,
-) -> Result<(), String> {
-    let (device_changed, size_changed, autostart_changed) = {
-        let mut current = state.settings.lock().unwrap();
-        let device_changed = current.device != new.device;
-        let size_changed = current.radar_size != new.radar_size;
-        let autostart_changed = current.start_with_windows != new.start_with_windows;
-        *current = new.clone();
-        (device_changed, size_changed, autostart_changed)
+/// Store, apply and persist a full settings object.
+fn apply_settings(app: &AppHandle, state: &AppState, new: Settings) -> Result<(), String> {
+    let old = {
+        let mut current = lock(&state.settings);
+        std::mem::replace(&mut *current, new.clone())
     };
-
-    push_params(state, &new);
-    apply_window_settings(app, &new, size_changed);
-    if device_changed {
-        restart_engine(app, state);
+    *lock(&state.shared.params) = new.engine_params();
+    state.shared.passthrough_gain.store(
+        new.passthrough_volume.clamp(0.0, 2.0).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let audio = new.audio_config();
+    if audio != *lock(&state.audio_config) {
+        restart_audio(app, state, audio);
     }
-    if autostart_changed {
+    if old.profile != new.profile {
+        let p = profile::load(&state.config_dir, &new.profile);
+        set_profile(app, state, p);
+    }
+    if !old.overlay_geometry_eq(&new) {
+        sync_overlay(app);
+    }
+    if old.start_with_windows != new.start_with_windows {
         let _ = settings::set_autostart(new.start_with_windows);
     }
-    if notify {
-        let _ = app.emit("settings-changed", new.clone());
-    }
+    let _ = app.emit("settings-changed", new.clone());
     settings::save(app, &new)
 }
 
-#[tauri::command]
-fn list_audio_devices() -> Vec<String> {
-    audio::list_output_devices()
-}
+// --- commands ----------------------------------------------------------------
 
 #[tauri::command]
 fn get_settings(state: State<AppState>) -> Settings {
-    state.settings.lock().unwrap().clone()
+    lock(&state.settings).clone()
 }
 
 #[tauri::command]
 fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<(), String> {
-    apply_and_save(&app, &state, settings, false)
+    apply_settings(&app, &state, settings)
 }
 
 #[tauri::command]
 fn reset_settings(app: AppHandle, state: State<AppState>) -> Result<Settings, String> {
-    // Keep the things that are about *this machine*, reset the tuning.
-    let keep = state.settings.lock().unwrap().clone();
+    // Keep what is about this machine; reset the look and the tuning.
+    let keep = lock(&state.settings).clone();
     let fresh = Settings {
-        device: keep.device.clone(),
-        radar_size: keep.radar_size,
+        capture_device: keep.capture_device,
+        passthrough_enabled: keep.passthrough_enabled,
+        passthrough_device: keep.passthrough_device,
+        monitor: keep.monitor,
+        profile: keep.profile,
         start_with_windows: keep.start_with_windows,
+        start_minimized: keep.start_minimized,
         ..Settings::default()
     };
-    apply_and_save(&app, &state, fresh.clone(), true)?;
+    apply_settings(&app, &state, fresh.clone())?;
     Ok(fresh)
 }
 
 #[tauri::command]
-fn list_presets(app: AppHandle) -> Vec<Option<String>> {
-    settings::preset_names(&app)
+fn list_audio_devices() -> Vec<audio::DeviceInfo> {
+    audio::list_output_devices()
 }
 
 #[tauri::command]
-fn save_preset(
-    app: AppHandle,
-    state: State<AppState>,
-    slot: usize,
-    name: String,
-) -> Result<(), String> {
-    let snapshot = state.settings.lock().unwrap().clone();
-    let label = if name.trim().is_empty() {
-        format!("Preset {}", slot + 1)
-    } else {
-        name.trim().to_string()
+fn list_monitors(app: AppHandle) -> Vec<overlay::MonitorInfo> {
+    overlay::list_monitors(&app)
+}
+
+#[tauri::command]
+fn get_status(state: State<AppState>) -> audio::Status {
+    lock(&state.shared.status).clone()
+}
+
+#[tauri::command]
+fn overlay_geometry(app: AppHandle, state: State<AppState>) -> Option<overlay::OverlayGeometry> {
+    let s = lock(&state.settings).clone();
+    overlay::geometry(&app, &s).map(|(_, g)| g)
+}
+
+#[tauri::command]
+fn list_profiles(state: State<AppState>) -> Vec<profile::ProfileInfo> {
+    profile::list(&state.config_dir)
+}
+
+#[tauri::command]
+fn get_profile(state: State<AppState>) -> Profile {
+    lock(&state.profile).clone()
+}
+
+#[tauri::command]
+fn save_profile(app: AppHandle, state: State<AppState>, profile: Profile) -> Result<(), String> {
+    profile::save(&state.config_dir, &profile)?;
+    set_profile(&app, &state, profile);
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_profile(app: AppHandle, state: State<AppState>) -> Result<Profile, String> {
+    let id = lock(&state.profile).id.clone();
+    let p = profile::reset(&state.config_dir, &id)?;
+    set_profile(&app, &state, p.clone());
+    Ok(p)
+}
+
+#[tauri::command]
+fn learn_start(state: State<AppState>, category: String, name: String) {
+    lock(&state.shared.control).learn = Some(audio::Learn {
+        category,
+        name,
+        examples: Vec::new(),
+    });
+}
+
+#[tauri::command]
+fn learn_cancel(state: State<AppState>) {
+    lock(&state.shared.control).learn = None;
+}
+
+/// Turn the sounds captured since `learn_start` into a signature and save it
+/// in the active profile.
+#[tauri::command]
+fn learn_finish(app: AppHandle, state: State<AppState>) -> Result<Signature, String> {
+    let learn = lock(&state.shared.control)
+        .learn
+        .take()
+        .ok_or("Not learning")?;
+    if learn.examples.len() < 3 {
+        return Err(format!(
+            "Only {} sound(s) captured; need at least 3. Fire the weapon several times while learning.",
+            learn.examples.len()
+        ));
+    }
+    let (shape, decay_db, attack_db, centroid_hz) =
+        summarize(&learn.examples).ok_or("No usable sounds captured")?;
+    let mut p = lock(&state.profile).clone();
+    let sig = Signature {
+        id: format!("sig-{}-{}", now_unix(), p.signatures.len()),
+        category: learn.category,
+        name: if learn.name.trim().is_empty() {
+            "Signature".into()
+        } else {
+            learn.name.trim().to_string()
+        },
+        shape,
+        decay_db,
+        attack_db,
+        centroid_hz,
+        examples: learn.examples.len() as u32,
+        created_unix: now_unix(),
     };
-    settings::save_preset(&app, slot, TuningPreset::capture(label, &snapshot))
+    p.signatures.push(sig.clone());
+    profile::save(&state.config_dir, &p)?;
+    set_profile(&app, &state, p);
+    Ok(sig)
 }
 
 #[tauri::command]
-fn load_preset(app: AppHandle, state: State<AppState>, slot: usize) -> Result<Settings, String> {
-    let preset =
-        settings::load_preset(&app, slot).ok_or_else(|| format!("Preset {} is empty", slot + 1))?;
-    let mut next = state.settings.lock().unwrap().clone();
-    preset.apply_to(&mut next);
-    apply_and_save(&app, &state, next.clone(), true)?;
-    Ok(next)
+fn delete_signature(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
+    let mut p = lock(&state.profile).clone();
+    p.signatures.retain(|s| s.id != id);
+    profile::save(&state.config_dir, &p)?;
+    set_profile(&app, &state, p);
+    Ok(())
 }
 
 #[tauri::command]
-fn open_config_dir(app: AppHandle) -> Result<(), String> {
-    let dir = settings::config_dir(&app).ok_or("no config dir")?;
+fn test_pattern(state: State<AppState>, seconds: f32) {
+    lock(&state.shared.control).test_pattern_until = if seconds > 0.0 {
+        Some(Instant::now() + Duration::from_secs_f32(seconds.min(60.0)))
+    } else {
+        None
+    };
+}
+
+#[tauri::command]
+fn channel_test(app: AppHandle, state: State<AppState>) {
+    let device = lock(&state.settings).capture_device.clone();
+    audio::channel_test(app, device, state.channel_test_busy.clone());
+}
+
+#[tauri::command]
+fn record_start(state: State<AppState>) {
+    lock(&state.shared.control).record_to = Some(state.config_dir.join("recordings"));
+}
+
+#[tauri::command]
+fn record_stop(state: State<AppState>) {
+    lock(&state.shared.control).stop_recording = true;
+}
+
+#[tauri::command]
+fn open_config_dir(state: State<AppState>) -> Result<(), String> {
+    let dir = state.config_dir.clone();
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(windows)]
     {
@@ -164,54 +285,171 @@ fn open_config_dir(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn load_preset_slot(app: &AppHandle, slot: usize) {
-    let state = app.state::<AppState>();
-    let _ = load_preset(app.clone(), state, slot);
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    shutdown(&app);
+    app.exit(0);
 }
 
-fn toggle_click_through(app: &AppHandle) {
+// --- window, tray, hotkeys ---------------------------------------------------
+
+fn show_settings(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(SETTINGS_LABEL) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn toggle_settings(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(SETTINGS_LABEL) {
+        if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) {
+            let _ = w.hide();
+        } else {
+            show_settings(app);
+        }
+    }
+}
+
+fn toggle_overlay(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let snapshot = {
-        let mut s = state.settings.lock().unwrap();
-        s.click_through = !s.click_through;
-        s.clone()
+    let mut next = lock(&state.settings).clone();
+    next.overlay_enabled = !next.overlay_enabled;
+    let _ = apply_settings(app, &state, next);
+}
+
+fn start_test_pattern(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    lock(&state.shared.control).test_pattern_until = Some(Instant::now() + Duration::from_secs(6));
+}
+
+fn save_settings_window(app: &AppHandle) {
+    let Some(w) = app.get_webview_window(SETTINGS_LABEL) else {
+        return;
     };
-    apply_window_settings(app, &snapshot, false);
-    let _ = settings::save(app, &snapshot);
-    let _ = app.emit("click-through-changed", snapshot.click_through);
+    let maximized = w.is_maximized().unwrap_or(false);
+    if w.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) else {
+        return;
+    };
+    let mut ws = WindowState {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized,
+    };
+    if maximized {
+        // Keep the restored geometry from before.
+        if let Some(prev) = settings::load_window(app) {
+            ws = WindowState {
+                maximized: true,
+                ..prev
+            };
+        }
+    }
+    settings::save_window(app, &ws);
 }
 
-/// True when the saved point lands on a monitor that still exists. Guards
-/// against restoring the window off-screen after a display is unplugged or the
-/// layout changes.
-fn position_is_visible(window: &tauri::WebviewWindow, x: i32, y: i32) -> bool {
-    let Ok(monitors) = window.available_monitors() else {
+/// True when a decent part of the saved window lands on a current monitor.
+fn window_is_visible(app: &AppHandle, ws: &WindowState) -> bool {
+    let Ok(monitors) = app.available_monitors() else {
         return false;
     };
     monitors.iter().any(|m| {
         let p = m.position();
         let s = m.size();
-        // Require a reasonable chunk of the title area to be on-screen.
-        x >= p.x - 40
-            && y >= p.y - 10
-            && x < p.x + s.width as i32 - 80
-            && y < p.y + s.height as i32 - 60
+        ws.x + 120 > p.x
+            && ws.y + 20 > p.y
+            && ws.x < p.x + s.width as i32 - 120
+            && ws.y < p.y + s.height as i32 - 60
     })
 }
 
-/// Append every panic to `crash.log` in the config folder. Release builds have
-/// no console, so a panic otherwise leaves no trace for a tester to send.
+fn restore_settings_window(app: &AppHandle, show: bool) {
+    let Some(w) = app.get_webview_window(SETTINGS_LABEL) else {
+        return;
+    };
+    match settings::load_window(app) {
+        Some(ws) if window_is_visible(app, &ws) => {
+            let _ = w.set_size(PhysicalSize::new(ws.width.max(640), ws.height.max(480)));
+            let _ = w.set_position(PhysicalPosition::new(ws.x, ws.y));
+            if ws.maximized {
+                let _ = w.maximize();
+            }
+        }
+        _ => {
+            let _ = w.center();
+        }
+    }
+    if show {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn build_tray(app: &AppHandle, overlay_on: bool) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Settings", true, None::<&str>)?;
+    let overlay = CheckMenuItem::with_id(app, "overlay", "Border overlay", true, overlay_on, None::<&str>)?;
+    let test = MenuItem::with_id(app, "test", "Test pattern", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit SoundScout", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &overlay, &test, &sep, &quit])?;
+    {
+        let state = app.state::<AppState>();
+        *lock(&state.overlay_item) = Some(overlay);
+    }
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("SoundScout")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_settings(app),
+            "overlay" => toggle_overlay(app),
+            "test" => start_test_pattern(app),
+            "quit" => {
+                shutdown(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_settings(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+fn shutdown(app: &AppHandle) {
+    save_settings_window(app);
+    let state = app.state::<AppState>();
+    let audio = lock(&state.audio).take();
+    if let Some(a) = audio {
+        a.stop();
+    }
+}
+
+/// Append every panic to `crash.log` in the config folder; release builds have
+/// no console.
 fn install_crash_log(dir: PathBuf) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         let line = format!(
-            "unix={unix} v{} thread '{thread}': {info}
-",
+            "unix={} v{} thread '{thread}': {info}\n",
+            now_unix(),
             env!("CARGO_PKG_VERSION")
         );
         let _ = std::fs::create_dir_all(&dir);
@@ -228,18 +466,18 @@ fn install_crash_log(dir: PathBuf) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let start_hidden = std::env::args().any(|a| a == "--minimized");
     tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_shortcuts(["ctrl+alt+s", "ctrl+alt+1", "ctrl+alt+2", "ctrl+alt+3"])
+                .with_shortcuts(["ctrl+alt+o", "ctrl+alt+s", "ctrl+alt+t"])
                 .expect("valid shortcuts")
                 .with_handler(|app, shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         match shortcut.key {
-                            Code::KeyS => toggle_click_through(app),
-                            Code::Digit1 => load_preset_slot(app, 0),
-                            Code::Digit2 => load_preset_slot(app, 1),
-                            Code::Digit3 => load_preset_slot(app, 2),
+                            Code::KeyO => toggle_overlay(app),
+                            Code::KeyS => toggle_settings(app),
+                            Code::KeyT => start_test_pattern(app),
                             _ => {}
                         }
                     }
@@ -247,76 +485,90 @@ pub fn run() {
                 .build(),
         )
         .on_window_event(|window, event| {
+            if window.label() != SETTINGS_LABEL {
+                return;
+            }
             let app = window.app_handle().clone();
             match event {
-                WindowEvent::Moved(pos) => {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     let state = app.state::<AppState>();
-                    *state.window_pos.lock().unwrap() = Some((pos.x, pos.y));
-                    // Throttled persist so the position survives a hard kill
-                    // (previously it was only written on a clean close).
-                    let mut last = state.last_pos_save.lock().unwrap();
-                    if last.elapsed() > Duration::from_secs(1) {
+                    let mut last = lock(&state.last_window_save);
+                    if last.elapsed() > Duration::from_millis(700) {
                         *last = Instant::now();
-                        settings::save_window(&app, pos.x, pos.y);
+                        drop(last);
+                        save_settings_window(&app);
                     }
                 }
-                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
-                    let pos = *app.state::<AppState>().window_pos.lock().unwrap();
-                    if let Some((x, y)) = pos {
-                        settings::save_window(&app, x, y);
-                    }
+                WindowEvent::CloseRequested { api, .. } => {
+                    // Closing the settings window keeps the border running;
+                    // the tray icon brings it back or quits.
+                    save_settings_window(&app);
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
                 _ => {}
             }
         })
-        .setup(|app| {
-            if let Some(dir) = settings::config_dir(app.handle()) {
-                install_crash_log(dir);
-            }
+        .setup(move |app| {
+            let config_dir = settings::config_dir(app.handle()).ok_or("no config dir")?;
+            install_crash_log(config_dir.clone());
             let mut loaded = settings::load(app.handle());
-            // Reconcile the stored flag with the actual registry state.
             loaded.start_with_windows = settings::autostart_enabled();
-
-            let state = AppState {
-                params: Arc::new(Mutex::new(AnalyzerParams {
-                    sensitivity: loaded.sensitivity,
-                    rear_bias: loaded.rear_bias,
-                    comms_filter: loaded.comms_filter,
-                    band_gains: [loaded.low_gain, loaded.mid_gain, loaded.high_gain],
-                    band_muted: [loaded.low_muted, loaded.mid_muted, loaded.high_muted],
-                    faint_boost: loaded.faint_boost,
-                    ambient_filter: loaded.ambient_filter,
-                    self_filter: loaded.self_filter,
-                    session_log: loaded.session_log,
-                })),
+            let prof = profile::load(&config_dir, &loaded.profile);
+            let shared = Arc::new(Shared::new(
+                loaded.engine_params(),
+                Classifier::from_profile(&prof),
+                loaded.passthrough_volume,
+            ));
+            app.manage(AppState {
                 settings: Mutex::new(loaded.clone()),
-                engine: Mutex::new(None),
-                window_pos: Mutex::new(None),
-                last_pos_save: Mutex::new(Instant::now()),
-            };
-            app.manage(state);
-            apply_window_settings(app.handle(), &loaded, true);
-            if let Some(w) = app.get_webview_window("main") {
-                if let Some((x, y)) = settings::load_window(app.handle()) {
-                    if position_is_visible(&w, x, y) {
-                        let _ = w.set_position(PhysicalPosition::new(x, y));
-                    } else {
-                        let _ = w.center();
-                    }
-                }
-            }
-            restart_engine(app.handle(), &app.state::<AppState>());
+                profile: Mutex::new(prof),
+                shared,
+                audio: Mutex::new(None),
+                audio_config: Mutex::new(AudioConfig::default()),
+                channel_test_busy: Arc::new(AtomicBool::new(false)),
+                config_dir,
+                last_window_save: Mutex::new(Instant::now()),
+                overlay_item: Mutex::new(None),
+            });
+            let handle = app.handle().clone();
+            let state = app.state::<AppState>();
+            restart_audio(&handle, &state, loaded.audio_config());
+            build_tray(&handle, loaded.overlay_enabled)?;
+            overlay::sync(&handle, &loaded);
+            restore_settings_window(&handle, !(start_hidden || loaded.start_minimized));
+
+            // Keep the border above borderless games that claim topmost.
+            let raiser = handle.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(3));
+                let h = raiser.clone();
+                let _ = raiser.run_on_main_thread(move || overlay::raise(&h));
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_audio_devices,
             get_settings,
             set_settings,
             reset_settings,
-            list_presets,
-            save_preset,
-            load_preset,
-            open_config_dir
+            list_audio_devices,
+            list_monitors,
+            get_status,
+            overlay_geometry,
+            list_profiles,
+            get_profile,
+            save_profile,
+            reset_profile,
+            learn_start,
+            learn_cancel,
+            learn_finish,
+            delete_signature,
+            test_pattern,
+            channel_test,
+            record_start,
+            record_stop,
+            open_config_dir,
+            quit_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running SoundScout");

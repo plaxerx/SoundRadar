@@ -1,114 +1,118 @@
-//! Offline replay: run the real analyzer over recorded audio and write a
-//! session log in exactly the format the live app records.
+//! Offline replay: run the live engine over a WAV file and print every sound
+//! it detects, with direction, category and the features rules are written
+//! against.
 //!
-//! This is how tuning is done against real gameplay instead of guesswork: the
-//! same DSP, fed recorded game audio, measured with `tools/analyze-session.mjs`.
+//! Record a clip with **Record audio** in Settings (it writes the monitored
+//! device's channels exactly as captured), then:
 //!
 //! ```text
-//! ffmpeg -i clip.mp4 -map 0:a:1 -ac 2 -ar 48000 -f f32le clip.f32
-//! cargo run --release --example replay -- clip.f32 48000 2 out.jsonl [key=value ...]
+//! cargo run --release --example replay -- capture.wav [profile.json] [key=value ...]
 //! ```
 //!
-//! Overridable keys: sensitivity, ambient_filter, self_filter, faint_boost,
-//! rear_bias, comms_filter, low_gain, mid_gain, high_gain.
+//! Keys: sensitivity, hide_own, hold_ms, fade_ms, classify_ms.
+//! Output is tab-separated, one sound per line, then a per-category summary.
 
-use soundscout_lib::analyzer::{Analyzer, AnalyzerParams};
-use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use soundscout_lib::engine::classify::Classifier;
+use soundscout_lib::engine::{Engine, EngineParams};
+use soundscout_lib::profile::Profile;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::exit;
-
-/// The live loop analyses the newest window roughly every 16 ms; envelopes and
-/// floor time constants are per-frame, so replay must hop at the same cadence.
-const FRAMES_PER_SECOND: f32 = 60.0;
-
-fn shipped_defaults() -> AnalyzerParams {
-    AnalyzerParams {
-        sensitivity: 0.5,
-        rear_bias: 0.5,
-        comms_filter: true,
-        band_gains: [1.0, 1.0, 1.0],
-        band_muted: [false, false, false],
-        faint_boost: 0.35,
-        ambient_filter: 0.6,
-        self_filter: 0.4,
-        session_log: false,
-    }
-}
-
-fn apply_override(p: &mut AnalyzerParams, kv: &str) -> Result<(), String> {
-    let (k, v) = kv.split_once('=').ok_or_else(|| format!("expected key=value, got {kv}"))?;
-    let f = || v.parse::<f32>().map_err(|e| format!("{k}: {e}"));
-    match k {
-        "sensitivity" => p.sensitivity = f()?,
-        "ambient_filter" => p.ambient_filter = f()?,
-        "self_filter" => p.self_filter = f()?,
-        "faint_boost" => p.faint_boost = f()?,
-        "rear_bias" => p.rear_bias = f()?,
-        "low_gain" => p.band_gains[0] = f()?,
-        "mid_gain" => p.band_gains[1] = f()?,
-        "high_gain" => p.band_gains[2] = f()?,
-        "comms_filter" => p.comms_filter = matches!(v, "1" | "true" | "on"),
-        _ => return Err(format!("unknown key {k}")),
-    }
-    Ok(())
-}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() < 4 {
-        eprintln!("usage: replay <audio.f32> <sample_rate> <channels> <out.jsonl> [key=value ...]");
+    let Some(wav_path) = args.first() else {
+        eprintln!("usage: replay <capture.wav> [profile.json] [key=value ...]");
         exit(2);
-    }
-    let rate: u32 = args[1].parse().expect("sample_rate");
-    let channels: usize = args[2].parse().expect("channels");
-    let mut params = shipped_defaults();
-    for kv in &args[4..] {
-        if let Err(e) = apply_override(&mut params, kv) {
-            eprintln!("{e}");
-            exit(2);
-        }
-    }
-
-    let mut raw = Vec::new();
-    File::open(&args[0])
-        .and_then(|mut f| f.read_to_end(&mut raw))
-        .unwrap_or_else(|e| {
-            eprintln!("read {}: {e}", args[0]);
-            exit(1)
-        });
-    let samples: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    let frames_total = samples.len() / channels;
-
-    let mut analyzer = Analyzer::new();
-    let window = analyzer.window_len(rate);
-    let hop = ((rate as f32) / FRAMES_PER_SECOND).round() as usize;
-    let mut out = BufWriter::new(File::create(&args[3]).expect("create output"));
-    let mut channel_data = vec![Vec::with_capacity(window); channels];
-    let (mut analysed, mut written) = (0u64, 0u64);
-
-    let mut end = window;
-    while end <= frames_total {
-        let start = end - window;
-        for (ch, buf) in channel_data.iter_mut().enumerate() {
-            buf.clear();
-            buf.extend((start..end).map(|i| samples[i * channels + ch]));
-        }
-        if let Some(frame) = analyzer.process(&channel_data, rate, &params) {
-            analysed += 1;
-            let t_ms = (end as u64 * 1000) / rate as u64;
-            if let Some(line) = frame.log_line(t_ms) {
-                writeln!(out, "{line}").expect("write");
-                written += 1;
+    };
+    let mut params = EngineParams::default();
+    let mut profile: Option<Profile> = None;
+    for a in &args[1..] {
+        if let Some((k, v)) = a.split_once('=') {
+            let v: f32 = v.parse().unwrap_or_else(|e| {
+                eprintln!("{k}: {e}");
+                exit(2)
+            });
+            match k {
+                "sensitivity" => params.sensitivity = v,
+                "hide_own" => params.hide_own = v,
+                "hold_ms" => params.hold_ms = v,
+                "fade_ms" => params.fade_ms = v,
+                "classify_ms" => params.classify_ms = v,
+                _ => {
+                    eprintln!("unknown key {k}");
+                    exit(2)
+                }
             }
+        } else {
+            let text = std::fs::read_to_string(a).unwrap_or_else(|e| {
+                eprintln!("{a}: {e}");
+                exit(1)
+            });
+            profile = Some(
+                serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|e| {
+                    eprintln!("{a}: {e}");
+                    exit(1)
+                }),
+            );
         }
-        end += hop;
     }
-    out.flush().expect("flush");
+    let classifier = profile
+        .as_ref()
+        .map(Classifier::from_profile)
+        .unwrap_or_else(Classifier::empty);
+
+    let wav = soundscout_lib::wav::read(Path::new(wav_path)).unwrap_or_else(|e| {
+        eprintln!("{wav_path}: {e}");
+        exit(1)
+    });
+    let mut engine = Engine::new(wav.sample_rate, wav.channels);
     eprintln!(
-        "replayed {:.1}s: {analysed} frames analysed, {written} with detections",
-        frames_total as f32 / rate as f32
+        "{} ch ({:?}), {} Hz, {:.1} s",
+        wav.channels,
+        engine.layout().kind,
+        wav.sample_rate,
+        wav.samples.len() as f64 / wav.channels as f64 / wav.sample_rate as f64
     );
+
+    println!("t\tangle\tintensity\tcategory\tsignature\town\tlevelDbfs\tattackDb\tlfRatio\thfRatio\tcentroidHz\tflatness\tdecayDb\tdiffuse\tbands");
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    // Feed in 10 ms blocks like the live loop.
+    let block = (wav.sample_rate as usize / 100) * wav.channels;
+    let mut total = 0;
+    for chunk in wav.samples.chunks(block) {
+        for e in engine.process(chunk, &params, &classifier) {
+            let cat = classifier
+                .category_ids
+                .get(e.category)
+                .cloned()
+                .unwrap_or_default();
+            *counts.entry(if e.own { format!("{cat} (own)") } else { cat.clone() }).or_default() += 1;
+            total += 1;
+            let f = &e.features;
+            println!(
+                "{:.3}\t{:.0}\t{:.2}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.0}\t{:.2}\t{:.1}\t{:.2}\t{}",
+                e.t,
+                e.angle,
+                e.intensity,
+                cat,
+                e.signature.as_deref().unwrap_or("-"),
+                e.own,
+                f.level_dbfs,
+                f.attack_db,
+                f.lf_ratio,
+                f.hf_ratio,
+                f.centroid_hz,
+                f.flatness,
+                f.decay_db,
+                f.diffuse,
+                f.bands
+            );
+        }
+    }
+    let minutes = wav.samples.len() as f64 / wav.channels as f64 / wav.sample_rate as f64 / 60.0;
+    eprintln!("\n{total} sounds, {:.0}/min", total as f64 / minutes.max(1e-9));
+    for (k, v) in counts {
+        eprintln!("  {k:<20} {v}");
+    }
 }
