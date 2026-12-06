@@ -116,21 +116,51 @@ export function Toggle({ label, checked, hint, disabled, onChange }: ToggleProps
   );
 }
 
-interface SectionProps {
+interface CardProps {
   title: string;
-  open: boolean;
-  onToggle: () => void;
+  subtitle?: string;
+  actions?: ReactNode;
   children: ReactNode;
 }
 
-export function Section({ title, open, onToggle, children }: SectionProps) {
+export function Card({ title, subtitle, actions, children }: CardProps) {
   return (
-    <div className={`section ${open ? "section-open" : ""}`}>
-      <button className="section-head" onClick={onToggle} aria-expanded={open}>
-        <span className="caret">{open ? "▾" : "▸"}</span>
-        {title}
-      </button>
-      {open && <div className="section-body">{children}</div>}
+    <section className="card">
+      <header className="card-head">
+        <div>
+          <h2>{title}</h2>
+          {subtitle && <p className="card-sub">{subtitle}</p>}
+        </div>
+        {actions && <div className="card-actions">{actions}</div>}
+      </header>
+      <div className="card-body">{children}</div>
+    </section>
+  );
+}
+
+interface SelectProps<T extends string> {
+  label: string;
+  value: T;
+  options: Array<{ value: T; label: string }>;
+  hint?: string;
+  disabled?: boolean;
+  onChange: (v: T) => void;
+}
+
+export function Select<T extends string>({ label, value, options, hint, disabled, onChange }: SelectProps<T>) {
+  return (
+    <div className={`field ${disabled ? "field-disabled" : ""}`}>
+      <label className="field-label">
+        <span>{label}</span>
+        <select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value as T)}>
+          {options.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {hint && <p className="hint">{hint}</p>}
     </div>
   );
 }

@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "SoundScout main window capabilities",
-  "windows": ["main"],
+  "description": "SoundScout settings and border windows",
+  "windows": [
+    "settings",
+    "edge-*"
+  ],
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging",
-    "core:window:allow-set-size",
     "global-shortcut:default"
   ]
 }

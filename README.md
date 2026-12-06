@@ -1,186 +1,150 @@
-# SoundRadar
+# SoundScout
 
-A visual sound radar for deaf and hard-of-hearing players of first-person
-shooters. It shows **where sounds are coming from**: footsteps, gunfire,
-vehicles. Players who can't hear directional audio get the same cues that
-hearing players get from their headphones.
+**See where game sounds come from.** SoundScout lights the edges of your
+screen in the direction of each sound, coloured by what it is: footsteps,
+gunfire, explosions, vehicles. It's built for deaf and hard-of-hearing
+players.
 
-The desktop app itself is named **SoundScout**. It is a standalone Windows
-program, not a game plugin or mod.
+![A gunshot ahead-right lights the top edge, footsteps behind-left light the bottom-left corner, a vehicle on the right glows green on the right edge](docs/border-preview.png)
 
-**Status: closed alpha (`0.2.0-alpha.1`).** Testers: start with
-[`TESTING.md`](TESTING.md).
+*Gunshot ahead-right lights the top edge. Footsteps behind-left light the
+bottom-left. A vehicle to your right glows green on the right edge.*
 
-## How it works — and what it never does
+- **Windows app, nothing to install in the game.** No mod, no extra hardware.
+- **Reads the game's real surround channels** through a free virtual 7.1
+  audio device, so direction includes front and back, whatever headset you
+  own.
+- **Never touches the game.** It only listens to the audio Windows plays,
+  the same way OBS does. See [Is this a cheat?](#is-this-a-cheat)
 
-SoundScout listens to the **Windows audio output**: the same mix your speakers
-or headset receive. It uses WASAPI loopback, the official Windows API that
-screen recorders such as OBS use. It turns that audio into direction marks on a
-small always-on-top radar.
+**Status: alpha.** Tested so far with PUBG: Battlegrounds.
 
-It **never**:
+## Download
 
-- injects into, reads from, or attaches to any game process
-- reads game memory or game files
-- hooks DirectX or inspects network traffic
-- recognises any specific game's sounds, or identifies players or enemies
-- interacts with anti-cheat software
+Get `SoundScout.exe` from the [latest release](https://github.com/plaxerx/SoundRadar/releases/latest).
+Unzip it anywhere and run it; there's no installer.
 
-It is generic acoustics applied to whatever your PC is playing, so it works with
-any game that outputs stereo or surround sound.
+The alpha isn't code-signed yet, so Windows may say *"Windows protected your
+PC"*. Choose **More info → Run anyway**.
 
-> **Fair play.** Even a tool that only visualises audio is subject to each
-> game's terms of service. Read `COMPLIANCE.md` before using it in online play.
-> Consider asking the publisher for a written accessibility accommodation. The
-> in-app disclaimer applies: use with online games is at your own risk.
+## Setup (about 5 minutes)
 
-## Reading the radar
+1. Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free) and
+   reboot.
+2. Press `Win+R`, type `mmsys.cpl`. On **Playback**, select **CABLE Input**
+   → **Configure** → **7.1 Surround**. Under **Properties → Advanced**, pick
+   48000 Hz.
+3. Start the game. In Windows Settings → System → Sound → **Volume mixer**,
+   set the game's output to **CABLE Input**. Leave everything else (Discord,
+   music) on your headset.
+4. In SoundScout → **Audio setup**: monitored device = **CABLE Input**, turn
+   on **passthrough**, pick your headset. The status should read
+   **8 ch · Surround71**.
+5. Press **Run channel test**. Each speaker should light its own spot on the
+   border.
 
-The radar is a first-person view, not a compass. The red chevron at the top is
-**straight ahead**.
+Run the game in **borderless windowed** mode; nothing can draw over
+exclusive fullscreen without hooking the game. Use a wired headset if you
+can: Bluetooth adds its own delay.
 
-| Mark | Meaning |
+Already have a real 5.1/7.1 device (surround speakers, a USB headset in 7.1
+mode)? Monitor it directly and leave passthrough off.
+
+## Reading the border
+
+| Colour | Sound |
 | --- | --- |
-| Orange wedge | Low frequencies, 40–200 Hz: explosions, vehicles, distant gunfire |
-| Yellow wedge | Mid frequencies, 260–1400 Hz: voices, footstep body |
-| Blue wedge | High frequencies, 2.6–9 kHz: cracks, reloads, close footsteps |
-| Green wedge (translucent) | Sustained faint directional sound, ambience-adjacent |
-| Glow at the centre | Non-positional audio such as voice chat or centred music |
-| Contact dot + clock readout | A recent sharp sound held on screen, e.g. `10:30 · close · ×3` |
-| Red ring from the centre | A **faint** new sound behind you (surround only) |
-| `NO AUDIO` / `NO CAPTURE` | Nothing is reaching the app. Check the output device. |
+| **Red** | Gunfire |
+| **Cyan** | Footsteps |
+| **Green**, steady | A sustained sound such as a vehicle engine |
+| Violet | Explosion |
+| White, dim | Bullet crack: the bullet passing you, **not** the shooter |
+| Grey | Anything else |
 
-**Contacts** matter most for footsteps. A footstep is over in well under a
-second, so sharp sounds stay on the radar for a few seconds after they end.
-Repeated hits on one bearing count up (`×3`); that usually means someone moving.
-The readout points at the highest-priority contact. Quiet, repeating sources
-rank above loud ones, because a nearby gunshot is already obvious.
+Top edge = ahead, bottom edge = behind, sides = left and right, corners =
+45°. Every colour, the bar size and opacity, and the rules themselves are
+adjustable in Settings.
 
-**Distance** is an estimate, not a rangefinder. Air absorbs high frequencies
-with distance, so sounds with strong highs are drawn nearer the centre, and
-low-only rumbles sit out at the rim.
-
-## Getting the best results
-
-- **Use 5.1 or 7.1 output** if your hardware supports it (Windows Sound
-  settings → your device → speaker configuration). Stereo carries **no
-  front/back information at all**: sounds can only be placed across the front
-  half. The radar shades the rear half and disables rear alerts in stereo. That
-  is a limit of stereo, not of the tool.
-- Run games in **borderless windowed** mode. Always-on-top windows cannot draw
-  over exclusive fullscreen.
-- Check the **status card** at the top of Settings first when something looks
-  wrong. It shows capture level, channel layout and sample rate.
-- The **Data folder** button opens `%APPDATA%\com.soundscout.accessibility`:
-  settings, session logs, and `crash.log` if the app ever hits an internal
-  error. The analyzer restarts itself after such an error.
-
-### Controls
-
-- `Ctrl+Alt+S` toggles click-through, so mouse input passes to the game. A badge
-  stays on screen while it is on, so the way back is always visible.
-- `Ctrl+Alt+1` / `2` / `3` loads tuning presets, even mid-game.
-- Settings: sensitivity, ambient and self filters, per-band weighting, mark size
-  (1–20°), contact hold, falling-circle display mode, colour-blind and custom
-  palettes, high contrast, opacity, size and start-with-Windows.
+Hotkeys: `Ctrl+Alt+O` border on/off, `Ctrl+Alt+S` settings,
+`Ctrl+Alt+T` test pattern.
 
 ## How accurate is it?
 
-The final tuning pass was measured on **20 minutes of recorded stereo PUBG
-gameplay** (24 clips, 2,399 transients). An independent onset detector on the
-raw audio supplied the reference sounds. Each sound's broadband left/right pan
-supplied its reference bearing. The replay tool fed the recordings through the
-exact same DSP the app runs.
+Measured, not guessed. The PUBG rules were tuned on 100 labelled weapon
+recordings (about 2,750 shots) from the
+[PUBG wiki](https://pubg.fandom.com/wiki/Category:Audio), run through
+SoundScout's own analyzer.
 
-| | Before tuning | After tuning |
-| --- | --- | --- |
-| Median bearing error | 45.3° | **9.9°** |
-| Bearings within ±7.5° (a 1/24-circle mark) | 11.4% | **40.6%** |
-| Bearings within ±15° | 22.1% | **63.0%** |
-| Detections per minute | 331 | **135** |
-| Detections matching a real sound | 48% | **75%** |
-| Detection above chance | 3.6% | **25.8%** |
-| Distinct bearings shown at once | 3.7 | **2.5** |
+| | Result |
+| --- | --- |
+| Real gunshots shown as gunfire | **90%** (suppressed and open alike) |
+| Reloads, weapon draws, horns shown as gunfire | 3% |
+| Echo tails lighting the green "vehicle" glow | 0.9% of the time (was 88%) |
+| Direction on test signals | within about 1° |
 
-What these numbers do **not** show:
+**Not measured yet:** footsteps, explosions, engines and distant shots
+(the wiki has no recordings of them). Telling weapon *types* apart (AR vs.
+sniper) doesn't work from the sound alone; we measured it at chance level,
+so all gunfire is red.
 
-- **Surround was not validated.** The recordings are stereo.
-- **They are not footstep-specific.** The references are generic sharp sounds,
-  and most scored events sit near the centre, largely the player's own gunfire.
-- The reference bearing is a stereo-pan estimate, not ground-truth positions
-  from the game.
+## Is this a cheat?
 
-## Build from source
+SoundScout never injects into or attaches to a game, reads game memory or
+game files, hooks DirectX, inspects network traffic, or touches anti-cheat.
+It shows only what the game already plays through your speakers, as light
+instead of sound. That's the same thing commercial light bars for deaf
+gamers do.
 
-Prerequisites: Windows, Rust (MSVC toolchain), Node.js LTS, and Visual Studio
-Build Tools with the C++ workload.
+Publishers decide for themselves what counts as an unfair advantage. Read
+[`COMPLIANCE.md`](COMPLIANCE.md) before using it online, and consider asking
+the publisher's support for a written accessibility accommodation.
+
+## Good to know
+
+- **Passthrough adds a little audio delay** (roughly 30–60 ms). The border
+  itself isn't delayed.
+- **Stereo can't tell front from back.** If the status shows 2 ch, the
+  virtual cable isn't set to 7.1 (setup step 2).
+- **OLED monitors:** the bars show for about a second at a time in changing
+  places, so burn-in risk is low. Keep **Idle outline** at 0 (the default):
+  it's the one setting that draws something permanently.
+- Your settings and profiles live in
+  `%APPDATA%\com.soundscout.accessibility`. To uninstall, delete the app and
+  that folder (and turn off *Start with Windows* first if you enabled it).
+
+## Feedback
+
+Testing it? [`TESTING.md`](TESTING.md) says what we most want to know and
+how to report it. Open an issue here with what you saw, roughly when, and
+the version from the bottom of Settings.
+
+## For developers
+
+Tauri 2 + Rust (WASAPI loopback via cpal, FFT analysis) and a React/TypeScript
+settings window. Prerequisites: Windows, Rust (MSVC), Node.js LTS, Visual
+Studio Build Tools with the C++ workload.
 
 ```bash
 npm install
-npm run tauri dev
+npm run tauri dev                     # run with hot reload
+npm run tauri build -- --no-bundle    # release exe
+cd src-tauri && cargo test --lib      # unit tests
 ```
+
+Tuning tools, both running the same engine as the app:
 
 ```bash
-npm run tauri build -- --no-bundle
+# Replay a recording made with Settings → Detection → Record audio
+cargo run --release --example replay -- capture.wav src/profile/pubg.json
+# Score the rules on a folder of labelled clips (labels from file names)
+cargo run --release --example corpus -- <wav folder> src/profile/pubg.json > sounds.jsonl
+python tools/corpus_report.py sounds.jsonl
 ```
 
-Close the app before a release build; Windows locks the running exe. If the
-repository is inside OneDrive or another sync folder, point Cargo's target
-directory outside it (see `HANDOFF.md`).
-
-## Tuning with your own recordings
-
-**Live session logs.** Press **Record session** in Settings, play, stop, then
-summarise the log:
-
-```bash
-node tools/analyze-session.mjs "%APPDATA%\com.soundscout.accessibility\session-<stamp>.jsonl"
-```
-
-**Replay recorded clips offline.** This runs the app's DSP against video
-recordings and scores it. It needs ffmpeg and Python with numpy.
-
-```bash
-cd src-tauri && cargo build --release --example replay
-```
-
-```bash
-python tools/tuning/build_corpus.py "<folder of recorded clips>" --max 24
-```
-
-```bash
-python tools/tuning/evaluate.py baseline
-```
-
-```bash
-python tools/tuning/evaluate.py try-higher-sensitivity sensitivity=0.65
-```
-
-Compare **lift** (recall above chance), not raw recall. A detector that fires
-constantly scores high raw recall and no lift.
-
-## Architecture
-
-```
-Windows audio ─► WASAPI loopback (cpal) ─► ring buffer
-  ─► FFT per channel (window scales with sample rate)
-  ─► per-bin direction, weighted by onset flux × stereo coherence
-  ─► 72-bucket direction histogram, one bounded noise floor per bucket
-  ─► peaks ─► tracks ─► band-attack onsets ─► spill veto + bearing consensus
-  ─► 60 Hz event ─► React + canvas radar
-```
-
-- `src-tauri/src/analyzer/` — all DSP. `Analyzer` is shared by the app and the
-  replay tool.
-- `src-tauri/src/audio/` — loopback capture and reconnection.
-- `src-tauri/src/settings/` — settings, presets, autostart.
-- `src-tauri/examples/replay.rs` — offline replay of recorded audio.
-- `src/` — radar renderer, contacts, settings UI.
-- `tools/` — session-log summary and tuning harness.
-
-Engineering notes, including the measured reasoning behind each tuning
-constant, are in `HANDOFF.md`.
+Architecture, signal chain, constants and test history are in
+[`HANDOFF.md`](HANDOFF.md). If the repository sits in OneDrive, keep Cargo's
+target directory outside it (see HANDOFF).
 
 ## License
 
-GPL-3.0 — see `LICENSE`.
+[GPL-3.0](LICENSE).
