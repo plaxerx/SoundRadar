@@ -31,6 +31,32 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 use crate::engine::classify::{Classifier, Features};
+
+static LOG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Where `audio.log` goes (the config folder). Set once at start-up.
+pub fn set_log_dir(dir: PathBuf) {
+    let _ = LOG_DIR.set(dir);
+}
+
+/// Append a line to `audio.log`: stream opens, reopens and their reasons.
+/// Release builds have no console, and these events explain gaps and
+/// restarts that the Sound log alone cannot. Rotated at 1 MB.
+pub fn diag(msg: &str) {
+    use std::io::Write;
+    let Some(dir) = LOG_DIR.get() else { return };
+    let path = dir.join("audio.log");
+    if std::fs::metadata(&path).map_or(false, |m| m.len() > 1_000_000) {
+        let _ = std::fs::rename(&path, dir.join("audio.log.old"));
+    }
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{unix:.3} {msg}");
+    }
+}
 use crate::engine::layout::Layout;
 use crate::engine::{Engine, EngineParams, SourceView};
 use crate::wav::WavWriter;
@@ -177,7 +203,9 @@ struct CaptureQueue {
     samples: VecDeque<f32>,
     channels: usize,
     sample_rate: u32,
-    /// Bumped whenever the stream is (re)opened so the analyzer rebuilds.
+    /// Bumped when the stream's format changes so the analyzer rebuilds.
+    /// A reopen with the same format keeps the analyzer and its learned
+    /// background, so a stream hiccup does not cause a burst of false sounds.
     generation: u64,
 }
 
@@ -310,10 +338,16 @@ fn capture_loop(
         {
             let mut q = lock(&queue);
             q.samples.clear();
-            q.channels = channels;
-            q.sample_rate = sample_rate;
-            q.generation += 1;
+            if q.channels != channels || q.sample_rate != sample_rate {
+                q.channels = channels;
+                q.sample_rate = sample_rate;
+                q.generation += 1;
+            }
         }
+        diag(&format!(
+            "capture open: {} · {channels} ch · {sample_rate} Hz",
+            opened_name.as_deref().unwrap_or("?")
+        ));
         {
             let layout = Layout::for_channels(channels);
             let mut s = lock(&shared.status);
@@ -349,7 +383,7 @@ fn capture_loop(
                 }
             },
             move |err| {
-                eprintln!("capture stream error: {err}");
+                diag(&format!("capture stream error: {err}"));
                 cb_failed.store(true, Ordering::Relaxed);
             },
             None,
@@ -360,6 +394,7 @@ fn capture_loop(
         }) {
             Ok(s) => s,
             Err(e) => {
+                diag(&format!("capture open failed: {e}"));
                 set_error(&shared, Some(format!("Cannot open loopback capture: {e}")));
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
@@ -368,41 +403,65 @@ fn capture_loop(
         set_error(&shared, None);
 
         // Passthrough output on the same thread (cpal streams are not Send).
-        let pass = match (&config.passthrough_device, &ring) {
-            (Some(name), Some(ring)) => {
-                let result = if Some(name) == opened_name.as_ref() {
-                    Err("Passthrough device is the monitored device: that would feed back.".to_string())
-                } else {
-                    Passthrough::start(name, ring.clone(), &shared, config.passthrough_buffer_ms)
-                };
-                let mut s = lock(&shared.status);
-                match result {
-                    Ok(p) => {
-                        s.passthrough = Some(p.status());
-                        Some(p)
-                    }
-                    Err(e) => {
-                        s.passthrough = Some(PassStatus {
-                            device: name.clone(),
-                            ok: false,
-                            error: Some(e),
-                            ..Default::default()
-                        });
-                        None
-                    }
+        // A failed passthrough is retried on its own; it never tears down
+        // the capture (and so never restarts the analyzer).
+        let start_pass = |shared: &Arc<Shared>| -> Option<Passthrough> {
+            let (Some(name), Some(ring)) = (&config.passthrough_device, &ring) else {
+                lock(&shared.status).passthrough = None;
+                return None;
+            };
+            let result = if Some(name) == opened_name.as_ref() {
+                Err("Passthrough device is the monitored device: that would feed back.".to_string())
+            } else {
+                Passthrough::start(name, ring.clone(), shared, config.passthrough_buffer_ms)
+            };
+            let mut s = lock(&shared.status);
+            match result {
+                Ok(p) => {
+                    diag(&format!("passthrough open: {name}"));
+                    s.passthrough = Some(p.status());
+                    Some(p)
+                }
+                Err(e) => {
+                    diag(&format!("passthrough open failed: {name}: {e}"));
+                    s.passthrough = Some(PassStatus {
+                        device: name.clone(),
+                        ok: false,
+                        error: Some(e),
+                        ..Default::default()
+                    });
+                    None
                 }
             }
-            _ => {
-                lock(&shared.status).passthrough = None;
-                None
-            }
         };
+        let mut pass = start_pass(&shared);
+        let mut pass_retry_at: Option<Instant> = None;
+        if pass.is_none() && config.passthrough_device.is_some() {
+            pass_retry_at = Some(Instant::now() + Duration::from_secs(3));
+        }
 
         let mut ticks = 0u32;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
-            if failed.load(Ordering::Relaxed) || pass.as_ref().map_or(false, |p| p.failed()) {
+            if failed.load(Ordering::Relaxed) {
+                diag("capture reopen: stream reported an error");
                 break;
+            }
+            if pass.as_ref().map_or(false, |p| p.failed()) {
+                diag("passthrough failed; retrying in 2 s (capture keeps running)");
+                pass = None;
+                if let Some(ps) = lock(&shared.status).passthrough.as_mut() {
+                    ps.ok = false;
+                    ps.error = Some("Output stream failed; retrying".into());
+                }
+                pass_retry_at = Some(Instant::now() + Duration::from_secs(2));
+            }
+            if pass_retry_at.map_or(false, |t| Instant::now() >= t) {
+                pass_retry_at = None;
+                pass = start_pass(&shared);
+                if pass.is_none() {
+                    pass_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                }
             }
             ticks += 1;
             if let (Some(p), Some(ring)) = (&pass, &ring) {
@@ -416,6 +475,7 @@ fn capture_loop(
             if config.capture_device.is_none() && ticks % 20 == 0 {
                 let current = default_output_name();
                 if current.is_some() && current != opened_name {
+                    diag("capture reopen: Windows default output changed");
                     break;
                 }
             }

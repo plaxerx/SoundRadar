@@ -48,8 +48,10 @@ anti-cheat. Read [`COMPLIANCE.md`](COMPLIANCE.md) before using it online.
    border, and you should hear the bursts in your headset.
 6. Run PUBG in **borderless windowed** mode. Nothing can draw over exclusive
    fullscreen without hooking the game.
-7. Optional, for weapon colours: **Learn weapons** → go to Training Mode, pick a
-   class, press Start, fire 10–20 shots, press Save. Repeat per weapon.
+7. Optional: **Learn weapons** captures weapon signatures in Training Mode.
+   Measured on 100 labelled PUBG weapon clips, weapon *classes* could not be
+   told apart by their spectrum (chance level), so treat weapon colours as
+   experimental. Gunfire itself is detected reliably (about 90% of shots).
 
 A device that is already 5.1/7.1 (surround speakers, a USB headset in 7.1
 mode) can be monitored directly with passthrough off.
@@ -60,7 +62,7 @@ mode) can be monitored directly with passthrough off.
 | --- | --- |
 | Cyan | Footsteps |
 | Red | Gunfire not matched to a learned weapon |
-| Orange / amber / magenta / light yellow / lime / pink | Assault rifle / DMR / sniper / SMG / shotgun / pistol (needs learned signatures) |
+| Orange / amber / magenta / light yellow / lime / pink | Assault rifle / DMR / sniper / SMG / shotgun / pistol (needs learned signatures; experimental, see setup step 7) |
 | White, dim | Bullet crack: the bullet's path passing you, **not** the shooter |
 | Violet | Explosion |
 | Green, soft and continuous | Sustained sound such as a vehicle |
@@ -73,8 +75,8 @@ All colours, brightness, priorities and the rules themselves are editable on
 
 - **Audio setup:** monitored device, passthrough device / volume / buffer,
   live per-channel meters, channel test, start with Windows.
-- **Border:** monitor, which edges, depth in pixels, intensity, spread (glow
-  width in degrees), softness, louder-reaches-deeper, idle outline, hold, fade,
+- **Border:** monitor, which edges, bar thickness, opacity, bar length and
+  end fade (in pixels along the edge), idle outline, hold, fade,
   show at most N sounds, sustained layer. Live preview and test pattern.
 - **Detection:** sensitivity, hide my own sounds, classification window,
   audio recording for tuning.

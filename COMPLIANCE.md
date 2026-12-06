@@ -116,6 +116,13 @@ decides for its own game.
 5. **Honest uncertainty**: categories are estimates from audio alone; the
    tool never claims to know who made a sound, and it marks unmatched sounds
    as generic. No game files are read to build profiles.
+6. **Where the rule thresholds come from**: the PUBG gunfire, explosion and
+   bullet-crack thresholds were measured (2026-12-06) on publicly posted
+   PUBG weapon recordings from the official PUBG wiki's audio category
+   (pubg.fandom.com, Category:Audio), run through SoundScout's own analyzer
+   offline. Only derived numbers (thresholds) are in the profile; no audio
+   is shipped or stored in the repository, and the game installation is
+   never read.
 
 ## Bottom line
 

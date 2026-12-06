@@ -41,6 +41,8 @@ pub const SECTORS: usize = 72;
 const BAND_LO_HZ: f32 = 80.0;
 const BAND_HI_HZ: f32 = 16_000.0;
 const HOP_SECONDS: f32 = 0.010;
+/// Start-up time spent learning the background before anything is reported.
+const WARMUP_SECONDS: f32 = 0.3;
 /// Onset bands within this angle of a cluster join it.
 const CLUSTER_DEG: f32 = 30.0;
 /// A new cluster this close to an event that started in the last few frames is
@@ -192,7 +194,8 @@ pub struct Engine {
     eref: Vec<[f32; NUM_BANDS]>,
     floor_db: [f32; NUM_BANDS],
     channel_db: Vec<f32>,
-    primed: bool,
+    /// Hops at start-up that only learn the floor and emit nothing.
+    warmup_hops: u64,
     frame: u64,
     next_id: u64,
     pending: Vec<Pending>,
@@ -262,7 +265,7 @@ impl Engine {
             eref: vec![[0.0; NUM_BANDS]; ch],
             floor_db: [FLOOR_MIN_DB; NUM_BANDS],
             channel_db: vec![-120.0; ch],
-            primed: false,
+            warmup_hops: (WARMUP_SECONDS / HOP_SECONDS).round() as u64,
             frame: 0,
             next_id: 1,
             pending: Vec::new(),
@@ -371,14 +374,16 @@ impl Engine {
         }
         let total_db: Vec<f32> = total.iter().map(|&x| db(x)).collect();
 
-        if !self.primed {
-            // Prime references from the first frame. Starting them at silence
-            // would make capture start look like a sound everywhere at once.
+        if self.frame <= self.warmup_hops {
+            // Warm-up: only learn. The analysis window starts out empty, so
+            // the first frames read lower than whatever is already playing;
+            // priming the floor from them made ongoing game ambience look like
+            // a burst of new sounds after every (re)start. The reference
+            // follows the input and the floor takes the loudest level seen.
             self.eref = self.e.clone();
             for b in 0..NUM_BANDS {
-                self.floor_db[b] = total_db[b].max(FLOOR_MIN_DB);
+                self.floor_db[b] = self.floor_db[b].max(total_db[b]);
             }
-            self.primed = true;
             return;
         }
 
@@ -903,5 +908,36 @@ mod tests {
         let audio = vec![0.0f32; 48_000 * 8];
         let events = eng.process(&audio, &EngineParams::default(), &Classifier::empty());
         assert!(events.is_empty());
+    }
+
+    /// Game ambience already playing when the analyzer (re)starts must not
+    /// read as sounds. Regression: the floor was primed from the stream's
+    /// first (silent) frame, so the ambience arriving a moment later logged
+    /// as loud sounds in every direction after each restart (t ≈ 0.12 s).
+    #[test]
+    fn ambience_at_start_produces_nothing() {
+        let sr = 48_000u32;
+        let mut seed = 0x1234_5678u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        // A freshly opened loopback stream delivers silence first, then the
+        // game's ongoing audio: 0.12 s of zeros, then 2 s of steady
+        // broadband noise on every channel, about -26 dBFS.
+        let lead = (sr as f32 * 0.12) as usize * 8;
+        let audio: Vec<f32> = (0..sr as usize * 2 * 8)
+            .map(|i| if i < lead { 0.0 } else { 0.05 * noise() })
+            .collect();
+        for _ in 0..3 {
+            let mut eng = Engine::new(sr, 8);
+            let events = eng.process(&audio, &EngineParams::default(), &Classifier::empty());
+            assert!(
+                events.is_empty(),
+                "{} events from steady ambience: {:?}",
+                events.len(),
+                events.iter().map(|e| (e.t, e.angle)).collect::<Vec<_>>()
+            );
+        }
     }
 }

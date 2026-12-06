@@ -62,20 +62,20 @@ export default function BorderPage({ settings: s, update, monitors, profile, ref
         </div>
         {!s.edgeBottom && <p className="hint">With the bottom edge off, sounds directly behind you only show as spill on the lower corners.</p>}
         <Slider
-          label="Border depth"
+          label="Bar thickness"
           value={s.depthPx}
           min={4}
           max={Math.max(40, Math.floor(Math.min(monW, monH) / 3))}
           step={1}
           unit="px"
-          hint="How far the light reaches into the screen, in screen pixels."
+          hint="How far the bar reaches into the screen, in screen pixels. The bar is solid across its thickness."
           onChange={(v) => update({ depthPx: Math.round(v) })}
         />
       </Card>
 
       <Card title="Light">
         <Slider
-          label="Intensity"
+          label="Opacity"
           value={s.intensity}
           min={0.05}
           max={1}
@@ -84,29 +84,24 @@ export default function BorderPage({ settings: s, update, monitors, profile, ref
           onChange={(v) => update({ intensity: v })}
         />
         <Slider
-          label="Spread"
-          value={s.spreadDeg}
-          min={6}
-          max={120}
-          step={1}
-          unit="°"
-          hint="How wide one sound's light is along the border, in degrees of direction. Narrow is more precise; wide is easier to catch from the corner of your eye."
-          onChange={(v) => update({ spreadDeg: v })}
+          label="Bar length"
+          value={s.barLengthPx}
+          min={30}
+          max={600}
+          step={5}
+          unit="px"
+          hint="Length of the solid bar for one sound, along the edge. It is centred exactly where the sound is."
+          onChange={(v) => update({ barLengthPx: Math.round(v) })}
         />
         <Slider
-          label="Softness"
-          value={s.softness}
+          label="End fade"
+          value={s.barFadePx}
           min={0}
-          max={1}
-          step={0.01}
-          percent
-          hint="0 is a solid band; higher fades gradually into the screen."
-          onChange={(v) => update({ softness: v })}
-        />
-        <Toggle
-          label="Louder sounds reach deeper"
-          checked={s.dynamicDepth}
-          onChange={(v) => update({ dynamicDepth: v })}
+          max={150}
+          step={1}
+          unit="px"
+          hint="Length of the quick fade at each end of a bar. 0 is a fully hard end."
+          onChange={(v) => update({ barFadePx: Math.round(v) })}
         />
         <Slider
           label="Idle outline"

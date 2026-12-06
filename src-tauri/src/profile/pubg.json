@@ -2,10 +2,10 @@
   "id": "pubg",
   "name": "PUBG: Battlegrounds",
   "version": 1,
-  "notes": "Set PUBG's audio output to the 7.1 device SoundScout monitors (Windows Settings > System > Sound > Volume mixer > PUBG). PUBG outputs 5.1 or 7.1 when the endpoint is configured that way. Weapon classes need signatures: open Training Mode, pick a category, press Learn and fire the weapon 10-20 times. Until then all gunfire shows as 'Gunfire'. The supersonic crack of a bullet passing you comes from the bullet's path, not the shooter; the muzzle report (the lower 'thump' that follows) points at the shooter. The rule thresholds are a first pass and are meant to be tuned from the Sound log.",
+  "notes": "Set PUBG's audio output to the 7.1 device SoundScout monitors (Windows Settings > System > Sound > Volume mixer > PUBG). PUBG outputs 5.1 or 7.1 when the endpoint is configured that way. Gunfire, explosion and bullet-crack rules are measured against labelled PUBG weapon clips (tools/corpus_report.py). Weapon classes cannot be told apart by spectrum (measured at chance level), so gunfire shows as 'Gunfire'; learned signatures remain possible but are unproven. The supersonic crack of a bullet passing you comes from the bullet's path, not the shooter; the muzzle report (the lower 'thump' that follows) points at the shooter. The footsteps rule is still a first pass until footsteps are recorded.",
   "categories": [
-    { "id": "footsteps", "label": "Footsteps", "color": "#22d3ee", "priority": 90, "holdScale": 1.4, "description": "Short mid-frequency transients, usually repeating." },
-    { "id": "gunfire", "label": "Gunfire", "color": "#ff3b30", "priority": 70, "description": "Gunfire not matched to a weapon-class signature." },
+    { "id": "footsteps", "label": "Footsteps", "color": "#00ffff", "priority": 90, "holdScale": 1.4, "description": "Short mid-frequency transients, usually repeating." },
+    { "id": "gunfire", "label": "Gunfire", "color": "#ff0000", "priority": 70, "description": "Gunfire not matched to a weapon-class signature." },
     { "id": "gun_ar", "label": "Assault rifle", "color": "#ff6a00", "priority": 75, "description": "Learn from: M416, Beryl, AKM, SCAR-L, AUG..." },
     { "id": "gun_dmr", "label": "DMR", "color": "#ffc400", "priority": 76, "description": "Learn from: Mini14, SKS, SLR, Mk12..." },
     { "id": "gun_sr", "label": "Sniper rifle", "color": "#ff2daa", "priority": 80, "holdScale": 1.6, "description": "Learn from: Kar98k, M24, AWM, Mosin..." },
@@ -14,13 +14,13 @@
     { "id": "gun_pistol", "label": "Pistol", "color": "#f472b6", "priority": 72, "description": "Learn from: P92, P1911, R1895, Deagle..." },
     { "id": "bullet_crack", "label": "Bullet crack", "color": "#f8fafc", "priority": 60, "brightness": 0.65, "holdScale": 0.6, "description": "Supersonic crack of a passing bullet. Points along the bullet's path, not at the shooter." },
     { "id": "explosion", "label": "Explosion", "color": "#8b5cf6", "priority": 85, "holdScale": 1.5, "description": "Grenades, red-zone shells, vehicle explosions." },
-    { "id": "vehicle", "label": "Vehicle / sustained", "color": "#10b981", "priority": 40, "brightness": 0.7, "description": "Sustained directional sound such as engines. Drawn as a soft continuous glow." },
+    { "id": "vehicle", "label": "Vehicle / sustained", "color": "#00ff00", "priority": 40, "description": "Sustained directional sound such as engines. Drawn as a soft continuous glow." },
     { "id": "other", "label": "Other", "color": "#94a3b8", "priority": 10, "brightness": 0.6, "holdScale": 0.8, "description": "Anything that matched no rule." }
   ],
   "rules": [
     { "category": "bullet_crack", "note": "Very sharp, very short, mostly highs.", "when": { "hfRatio": [0.4, null], "attackDb": [15, null], "decayDb": [12, null], "centroidHz": [3000, null] } },
-    { "category": "explosion", "note": "Loud, low-heavy, long tail.", "when": { "lfRatio": [0.45, null], "levelDbfs": [-28, null], "decayDb": [null, 6], "attackDb": [10, null] } },
-    { "category": "gunfire", "note": "Sharp broadband transient.", "when": { "attackDb": [14, null], "bands": [14, null], "levelDbfs": [-36, null] } },
+    { "category": "explosion", "note": "Very low-heavy with a long tail. Set above the gunshot range: takes 0.2% of 2751 measured gunshots (wiki clips, 2026-12-06). Not yet checked against recorded explosions.", "when": { "lfRatio": [0.75, null], "levelDbfs": [-28, null], "decayDb": [null, 3], "attackDb": [10, null] } },
+    { "category": "gunfire", "note": "Broadband with real low end. Measured on 100 wiki weapon clips (2751 shots): catches 90.2% of shots, suppressed and open alike; fires on 3.4% of reloads, draws and horns.", "when": { "flatness": [0.40, null], "lfRatio": [0.10, null] } },
     { "category": "footsteps", "note": "Moderate, short, mid-band transient.", "when": { "attackDb": [6, 28], "levelDbfs": [null, -14], "centroidHz": [250, 5000], "lfRatio": [null, 0.5], "decayDb": [3, null] } }
   ],
   "signatures": [],

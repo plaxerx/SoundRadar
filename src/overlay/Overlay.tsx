@@ -28,8 +28,9 @@ export default function Overlay({ edge }: { edge: string }) {
       // Window size is physical pixels; draw at that resolution.
       canvas.width = rect.w;
       canvas.height = rect.h;
-      // ~2–3 physical px per texel keeps the strip cheap and the glow smooth.
-      const texel = Math.max(2, Math.round(Math.max(geometry.monitorWidth, geometry.monitorHeight) / 1400));
+      // One texel per physical pixel: the strips are thin, so this stays
+      // cheap, and the bar's edges stay crisp.
+      const texel = 1;
       renderer.setGeometry(
         geometry.monitorWidth,
         geometry.monitorHeight,
@@ -43,9 +44,8 @@ export default function Overlay({ edge }: { edge: string }) {
     const applySettings = (s: Settings) => {
       params = {
         intensity: s.intensity,
-        spreadDeg: s.spreadDeg,
-        softness: s.softness,
-        dynamicDepth: s.dynamicDepth,
+        barLengthPx: s.barLengthPx,
+        barFadePx: s.barFadePx,
         idleGlow: s.idleGlow,
         sustainedGain: s.sustainedLayer ? s.sustainedGain : 0,
       };

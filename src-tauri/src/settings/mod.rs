@@ -24,16 +24,14 @@ pub struct Settings {
     pub overlay_enabled: bool,
     /// Monitor id from `list_monitors`; `None` = primary.
     pub monitor: Option<String>,
-    /// Thickness of the lit border, physical pixels.
+    /// Thickness of the lit bar, physical pixels.
     pub depth_px: u32,
-    /// 0–1 overall brightness.
+    /// 0–1 opacity of a fully lit bar.
     pub intensity: f32,
-    /// Width of one sound's glow along the border, in degrees of direction.
-    pub spread_deg: f32,
-    /// 0 = hard band, 1 = long soft falloff into the screen.
-    pub softness: f32,
-    /// Louder sounds reach deeper into the border.
-    pub dynamic_depth: bool,
+    /// Length of one sound's solid bar along the edge, physical pixels.
+    pub bar_length_px: u32,
+    /// Length of the quick fade at each end of a bar, physical pixels.
+    pub bar_fade_px: u32,
     /// Faint always-on outline so the border position is visible (0–0.3).
     pub idle_glow: f32,
     pub edge_top: bool,
@@ -57,7 +55,17 @@ pub struct Settings {
     // --- app ---
     pub start_with_windows: bool,
     pub start_minimized: bool,
+
+    /// Bumped when defaults change in a way old configs should pick up.
+    /// Missing in configs written before 0.3.1, so it reads as 0 there.
+    #[serde(default)]
+    pub config_version: u32,
 }
+
+/// 1: hard-bar border (0.3.1). Older configs had a 48 px soft glow at 85%.
+/// 2: thicker, shorter, more opaque bars (owner request after the first rig
+///    test: 32 px deep, 75 px long, 90%).
+pub const CONFIG_VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -69,11 +77,10 @@ impl Default for Settings {
             passthrough_buffer_ms: 25,
             overlay_enabled: true,
             monitor: None,
-            depth_px: 48,
-            intensity: 0.85,
-            spread_deg: 28.0,
-            softness: 0.6,
-            dynamic_depth: true,
+            depth_px: 32,
+            intensity: 0.9,
+            bar_length_px: 75,
+            bar_fade_px: 12,
             idle_glow: 0.0,
             edge_top: true,
             edge_bottom: true,
@@ -90,6 +97,7 @@ impl Default for Settings {
             profile: "pubg".into(),
             start_with_windows: false,
             start_minimized: false,
+            config_version: CONFIG_VERSION,
         }
     }
 }
@@ -155,9 +163,23 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: PathBuf) -> Option<T> {
 }
 
 pub fn load(app: &AppHandle) -> Settings {
-    config_path(app, "config.json")
+    let mut s: Settings = config_path(app, "config.json")
         .and_then(read_json)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if s.config_version < 2 {
+        // The border look changed (soft glow → hard bar → bolder bar): carry
+        // old configs over to the current look.
+        let d = Settings::default();
+        s.depth_px = d.depth_px;
+        s.intensity = d.intensity;
+        s.bar_length_px = d.bar_length_px;
+        s.bar_fade_px = d.bar_fade_px;
+    }
+    if s.config_version < CONFIG_VERSION {
+        s.config_version = CONFIG_VERSION;
+        let _ = save(app, &s);
+    }
+    s
 }
 
 pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {

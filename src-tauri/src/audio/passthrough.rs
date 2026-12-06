@@ -134,7 +134,7 @@ impl Passthrough {
                     pos -= consumed as f64;
                 },
                 move |err| {
-                    eprintln!("passthrough stream error: {err}");
+                    super::diag(&format!("passthrough stream error: {err}"));
                     cb_failed.store(true, Ordering::Relaxed);
                 },
                 None,

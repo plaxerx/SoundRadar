@@ -10,9 +10,8 @@ export interface Settings {
   monitor: string | null;
   depthPx: number;
   intensity: number;
-  spreadDeg: number;
-  softness: number;
-  dynamicDepth: boolean;
+  barLengthPx: number;
+  barFadePx: number;
   idleGlow: number;
   edgeTop: boolean;
   edgeBottom: boolean;
@@ -31,6 +30,7 @@ export interface Settings {
 
   startWithWindows: boolean;
   startMinimized: boolean;
+  configVersion: number;
 }
 
 export interface Category {

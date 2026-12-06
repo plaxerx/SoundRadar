@@ -89,9 +89,18 @@ Stereo is supported (VBAP at ±45° stretched to ±90°) but has no rear.
 
 ## Border renderer
 
+Hard-bar style (owner request, 2026-12-05): a solid bar `depthPx` thick
+(default 32) at `intensity` opacity (default 90%); each sound is a solid
+segment `barLengthPx` long (default 75) centred on its direction, with a
+steep quadratic fade of `barFadePx` (default 12) at each end. Faint sounds are
+lifted (`sqrt(strength * 1.6)`) so they stay visible. Configs older than
+`configVersion` 1 are moved to the new depth and opacity on load.
+
 Each texel computes its angle from its monitor position (square-normalised ray
-from the centre) and its distance to the nearest enabled edge. Per frame a
-720-bin angle LUT is built from the sources; texels look it up. Four edge
+from the centre), maps it to a distance along the perimeter (`perimeterAt`),
+and checks its distance to the nearest enabled edge. Per frame a perimeter LUT
+(2 px bins) is built from the sources; texels look it up. Bar lengths are in
+pixels along the perimeter, so a bar turns a corner unchanged. Four edge
 windows therefore join seamlessly, and the preview uses the same code. Edge
 windows: transparent, undecorated, topmost, `focusable(false)`,
 `set_ignore_cursor_events(true)`, plus `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
@@ -121,6 +130,133 @@ Topmost is re-asserted every 3 s.
 - Whether cpal 0.18's channel order matches each endpoint's channel mask in
   every configuration (5.1 "side" vs "back" both map to ±110°, which is fine).
 
+## Next session: main-rig test (planned 2026-12-05 evening)
+
+`SoundScout.exe` in the repo root is the release build of commit `6969098`
+(branch `rebuild/edge-border`). It is untracked; do not commit it.
+
+### Setup
+
+1. Install VB-Audio Virtual Cable. `mmsys.cpl` → Playback → CABLE Input →
+   Configure → **7.1 Surround**; Properties → Advanced → **48000 Hz**. Set
+   CABLE Output (Recording tab) to 48000 Hz too, and the headset/speakers to
+   48000 Hz. Turn off audio enhancements on CABLE Input.
+2. Run `VBCABLE_ControlPanel.exe` as administrator; note the default Max
+   Latency, then try lower (2048 samples or less).
+3. Volume mixer → PUBG → Output: CABLE Input. Everything else stays on the
+   headset. Use a **wired** headset (Bluetooth adds 100–200 ms by itself).
+4. SoundScout → Audio setup: Monitored = CABLE Input, passthrough on → headset.
+   Status card should read 8 ch · Surround71 · 48.0 kHz.
+5. Run the **channel test**: 7 bursts clockwise from ahead (C, FR, SR, BR, BL,
+   SL, FL), each lighting its own spot and audible in the headset.
+
+### What to check and write down
+
+- [ ] Channel test: each speaker lights the right place.
+- [ ] Passthrough buffer: lowest value with no crackles / no "dropouts" in the
+      status card. Start at 25 ms (default), try 15, 10, 8.
+- [ ] Does the passthrough delay feel noticeable against gunshot muzzle flash?
+- [ ] VB-Cable Max Latency used.
+- [ ] Footsteps: lit in the right place? Coloured cyan?
+- [ ] Gunfire: direction right? Own shots hidden (Hide my own sounds = 50%)?
+- [ ] Bullet cracks vs. muzzle reports: separated? (crack = white, report = red)
+- [ ] Vehicles: green sustained glow toward the vehicle?
+- [ ] False alarms in quiet scenes, wind, rain, the plane.
+- [ ] Learn weapons in Training Mode (set Hide my own sounds to 0 first):
+      at least one AR, one DMR, one sniper; check they match afterwards.
+- [ ] Border over the game in borderless windowed; any stutter or FPS change?
+- [ ] CPU / memory of soundscout.exe after 30+ minutes.
+- [ ] **Record audio** (Detection page) for 5–10 minutes of real play. This
+      WAV is what the rules get tuned on with the replay tool.
+
+Bring back: the WAV from `%APPDATA%\com.soundscout.accessibility\recordings`,
+`profiles\pubg.json` (learned signatures), `crash.log` if present, and the
+notes above.
+
+## Passthrough latency
+
+Audio Radar works the same way on PC: their USB-C Command Module only drives
+the light bars; the audio goes game → their kernel-mode virtual 7.1 driver →
+their app → headset. Their passthrough sits inside their own driver; ours is
+VB-Cable plus the app's passthrough. They publish no latency figure.
+
+Estimated budget for what the player *hears* (the border is not delayed by
+passthrough; analysis reads the capture directly):
+
+| Stage | Roughly |
+| --- | --- |
+| VB-Cable internal buffer | 5–20 ms (Max Latency setting) |
+| Loopback capture period | ~10 ms (shared-mode engine period) |
+| Passthrough ring target | 25 ms default (`passthroughBufferMs`, 5–120) |
+| Output device | ~10–20 ms |
+| **Total** | **~30–60 ms** (README's "20–40 ms" is optimistic; fix after measuring) |
+
+Planned reductions, not yet built (decide after tonight's numbers):
+
+1. Lower the default ring target and tighten the drift controller so ~5–10 ms
+   holds without dropouts (`audio/passthrough.rs`: `target`, the 0.004
+   correction gain, the `fill` smoothing).
+2. Measure and show the actual passthrough delay in the status card (ring fill
+   plus cpal callback timestamps).
+3. IAudioClient3 low-latency shared mode (2.7–5 ms periods where the driver
+   supports it) for capture and render. cpal cannot request it, so this means
+   a small own WASAPI layer (the `windows` crate is already in the tree via
+   tauri).
+4. Own virtual 7.1 driver (Open item 2) removes the cable's buffer entirely.
+
+## Main-rig test findings (2026-12-05)
+
+- No rear direction: CABLE Input was still a 2-channel endpoint (registry
+  device format 2 ch, mask 0x3, no speaker config), so PUBG rendered stereo.
+  The Audio setup page already warns on 2 ch. Fix is configuring CABLE Input
+  as 7.1 and restarting PUBG and SoundScout.
+- Real gunshots were mostly logged as Other / Footsteps / Explosion (the
+  owner confirmed most log rows were gunshots). Measured and fixed, see
+  "Rules measured on labelled clips".
+- The log repeated the same rows at t = 0.12 s: each capture reopen built a
+  fresh engine that primed its floor from the stream's silent first frame,
+  so ongoing ambience read as loud sounds everywhere. Fixed with a 0.3 s
+  warm-up (floor = max seen), keeping the engine across same-format reopens,
+  and retrying passthrough without reopening capture. Regression test
+  `ambience_at_start_produces_nothing` fails on the old code. Reopens and
+  their reasons now go to `audio.log` in the config folder.
+- OneDrive left `src-tauri/gen/schemas/*.json` as online-only placeholders,
+  which fails tauri-build with os error 362. They are generated and
+  git-ignored: delete the folder and rebuild.
+
+## Rules measured on labelled clips (2026-12-06)
+
+Source: the 131 non-music files of the PUBG wiki's Category:Audio
+(pubg.fandom.com), downloaded to `%USERPROFILE%\soundscout-data` (outside
+the repo and OneDrive; never commit audio). They are stereo recordings of
+in-game output, mostly at the shooter. Workflow:
+
+```text
+ffmpeg -i clip.ogg -c:a pcm_f32le -ar 48000 clip.wav      # per file
+cargo run --release --example corpus -- <wav folder> src/profile/pubg.json > sounds.jsonl
+python tools/corpus_report.py sounds.jsonl [--signatures sigs.json]
+```
+
+Labels come from file names (`LABELS` in the script). "Shots" are detected
+sounds within 12 dB of each file's loudest.
+
+| Measure | Before | After |
+| --- | --- | --- |
+| Gunshots called gunfire (2751 shots, 100 files) | ~23% | 90.2% |
+| Reloads / draws / horns called gunfire (235 sounds) | 5.1% | 3.4% |
+| Gunshots taken by the explosion rule | 18.9% | 0.2% |
+
+- Gunfire is now `flatness >= 0.40 and lfRatio >= 0.10` (shots are broadband
+  with real low end; reloads and horns are tonal or thin). Suppressed and
+  open shots score the same (90.0% / 90.5%).
+- Explosion moved above the gunshot range (`lfRatio >= 0.75, decayDb <= 3`).
+  Not yet checked against real explosions: needs recordings.
+- Weapon class from the spectral shape is at chance level (13% for six
+  classes on the cleanest shots, chance 17%); signatures were not shipped.
+  Suppressed vs open is separable (86.5%, chance 50%): a candidate category.
+- Not covered by the clips: footsteps, explosions, engines, distant shots.
+  The footsteps rule is still unmeasured (it fires on 32% of reloads).
+
 ## Incidents
 
 - 2026-12-05: every WASAPI stream on the dev machine failed (cpal 0.16:
@@ -137,6 +273,7 @@ Topmost is re-asserted every 3 s.
 1. Tune PUBG rules on recorded 7.1 gameplay; ship near/far default guidance.
 2. Our own virtual 7.1 driver (no third-party cable). Needs WDK, an EV code
    signing certificate and Microsoft attestation signing; a large project.
+   Also the end-state for passthrough latency (see Passthrough latency).
 3. Per-edge weighting when an edge is disabled (rear sounds currently only
    spill onto the corners with the bottom edge off).
 4. Installer, code signing, update path (`bundle.active = false`).

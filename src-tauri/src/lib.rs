@@ -48,6 +48,10 @@ fn restart_audio(app: &AppHandle, state: &AppState, config: AudioConfig) {
         a.stop();
     }
     *lock(&state.audio_config) = config.clone();
+    audio::diag(&format!(
+        "audio start: capture={:?} passthrough={:?} buffer={} ms",
+        config.capture_device, config.passthrough_device, config.passthrough_buffer_ms
+    ));
     *audio = Some(AudioSystem::start(app.clone(), config, state.shared.clone()));
 }
 
@@ -114,7 +118,8 @@ fn get_settings(state: State<AppState>) -> Settings {
 }
 
 #[tauri::command]
-fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<(), String> {
+fn set_settings(app: AppHandle, state: State<AppState>, mut settings: Settings) -> Result<(), String> {
+    settings.config_version = settings::CONFIG_VERSION;
     apply_settings(&app, &state, settings)
 }
 
@@ -512,6 +517,7 @@ pub fn run() {
         .setup(move |app| {
             let config_dir = settings::config_dir(app.handle()).ok_or("no config dir")?;
             install_crash_log(config_dir.clone());
+            audio::set_log_dir(config_dir.clone());
             let mut loaded = settings::load(app.handle());
             loaded.start_with_windows = settings::autostart_enabled();
             let prof = profile::load(&config_dir, &loaded.profile);

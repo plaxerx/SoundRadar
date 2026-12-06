@@ -70,9 +70,8 @@ export default function Preview({ settings, categories, monitorWidth, monitorHei
       const { settings: s, categories: c } = live.current;
       r.render(sceneRef.current, styles(c), {
         intensity: s.intensity,
-        spreadDeg: s.spreadDeg,
-        softness: s.softness,
-        dynamicDepth: s.dynamicDepth,
+        barLengthPx: s.barLengthPx,
+        barFadePx: s.barFadePx,
         idleGlow: Math.max(s.idleGlow, 0),
         sustainedGain: s.sustainedLayer ? s.sustainedGain : 0,
       });
