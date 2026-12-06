@@ -100,11 +100,15 @@ def main():
         del args[i:i + 2]
 
     by_file = defaultdict(list)
+    sustained = {}
     for line in open(args[0], encoding="utf-8"):
         line = line.strip()
         if line:
             d = json.loads(line)
-            by_file[d["file"]].append(d)
+            if "event" in d:
+                by_file[d["file"]].append(d)
+            elif "sustainedVisibleFrac" in d:
+                sustained[d["file"]] = d
 
     shots = defaultdict(list)  # label -> [(file, event, category)]
     quiet = Counter()
@@ -136,6 +140,18 @@ def main():
             print(f"{'':12} (+{quiet[lab]} quieter sounds >12 dB under the file's loudest, not scored)")
     if unlabelled:
         print("ignored (no label):", ", ".join(sorted(unlabelled)))
+
+    if sustained:
+        print("\n== 1b. Sustained (green) layer: share of clip time it is visible ==")
+        per = defaultdict(list)
+        for f, d in sustained.items():
+            lab = label_of(f)
+            if lab is not None:
+                per["guns (echo bleed)" if lab in GUN else lab].append(d)
+        for k, ds in sorted(per.items()):
+            fr = [d["sustainedVisibleFrac"] for d in ds]
+            print(f"{k:18} {len(ds):3} files  mean {sum(fr) / len(fr):6.1%}  "
+                  f"worst {max(fr):6.1%}  files with any green: {sum(1 for x in fr if x > 0)}")
 
     print("\n== 2. Feature percentiles (p5 / p25 / median / p75 / p95) ==")
     groups = {"all guns": [e for lab in GUN for _, e, _ in shots.get(lab, [])],

@@ -24,7 +24,6 @@ delete the folder, and delete `%APPDATA%\com.soundscout.accessibility`.
 - Run the game in **borderless windowed** mode.
 - `Ctrl+Alt+O` toggles the border, `Ctrl+Alt+S` the settings window,
   `Ctrl+Alt+T` shows a test pattern.
-- For weapon colours, use **Learn weapons** in PUBG's Training Mode.
 
 ## What we most want to know
 
@@ -45,7 +44,7 @@ In priority order:
 
 For each report, include:
 
-- The **version**, shown at the bottom of Settings (e.g. `v0.3.0-alpha.1`).
+- The **version**, shown at the bottom of Settings (e.g. `v0.3.0-alpha.2`).
 - The **game**, and the **channel layout** from Audio setup → Status.
 - **What happened vs. what you expected**, with rough time and place: "around
   12 minutes in, footsteps behind-left showed as front-right".
@@ -67,7 +66,7 @@ Send reports to whoever invited you to the alpha, or open an issue at
 
 ## Known limitations
 
-- **Rules are a first pass**, not yet tuned on real 7.1 PUBG audio.
+- **Gunfire rules are measured** (about 90% of shots on labelled clips); footsteps and explosions are not yet.
 - **Stereo has no front/back.**
-- **Passthrough adds roughly 20–40 ms** of audio delay.
+- **Passthrough adds roughly 30–60 ms** of audio delay.
 - **Exclusive fullscreen hides the border.** Use borderless windowed.

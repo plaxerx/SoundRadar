@@ -168,17 +168,33 @@ export class BorderRenderer {
       for (let i = 0; i < tw; i++) {
         const X = region.x + (i + 0.5) * sx;
         const Y = region.y + (j + 0.5) * sy;
+        // Nearest enabled edge, and the texel's distance to it.
         let d = Infinity;
-        if (edges[0]) d = Math.min(d, Y);
-        if (edges[1]) d = Math.min(d, monH - Y);
-        if (edges[2]) d = Math.min(d, X);
-        if (edges[3]) d = Math.min(d, monW - X);
+        let edge = -1;
+        const dist = [Y, monH - Y, X, monW - X];
+        for (let e = 0; e < 4; e++) {
+          if (edges[e] && dist[e] < d) {
+            d = dist[e];
+            edge = e;
+          }
+        }
         const k = j * tw + i;
         if (d > depth) {
           this.binOf[k] = -1;
           continue;
         }
-        const s = perimeterAt(angleAt(X, Y, monW, monH), monW, monH);
+        // Position along the perimeter, measured straight across from that
+        // edge (not along the ray to the screen centre), so a bar's ends are
+        // square to the edge however thick the bar is.
+        const x = Math.min(monW, Math.max(0, X));
+        const y = Math.min(monH, Math.max(0, Y));
+        const P = 2 * (monW + monH);
+        let s: number;
+        if (edge === 0) s = x - monW / 2;
+        else if (edge === 3) s = monW / 2 + y;
+        else if (edge === 1) s = monW / 2 + monH + (monW - x);
+        else s = monW / 2 + monH + monW + (monH - y);
+        s = ((s % P) + P) % P;
         this.binOf[k] = Math.floor(s / BIN_PX) % bins;
       }
     }

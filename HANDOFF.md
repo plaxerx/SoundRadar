@@ -256,6 +256,16 @@ sounds within 12 dB of each file's loudest.
   Suppressed vs open is separable (86.5%, chance 50%): a candidate category.
 - Not covered by the clips: footsteps, explosions, engines, distant shots.
   The footsteps rule is still unmeasured (it fires on 32% of reloads).
+- Sustained (green) layer lit 87.8% of weapon-clip time from echo tails
+  and background. Two gates fixed it: a band that just had an onset feeds
+  no sustained glow for 1.5 s (`ECHO_HOLD_SECONDS`), and a sector must stay
+  on for 0.6 s (`SUSTAINED_PERSIST_SECONDS`) before it is drawn. Now 0.9%
+  (94 of 100 clips show none; the rest are long full-auto bursts). Tests:
+  `steady_hum_lights_sustained`, `shot_echo_does_not_light_sustained` (the
+  latter fails with both gates off). Real engines are unmeasured.
+- Bar ends were slanted: texels took their perimeter position along the
+  ray to the screen centre, shearing the inner edge (~28 px at 32 px
+  depth). Texels now project straight onto their nearest edge.
 
 ## Incidents
 

@@ -43,6 +43,14 @@ const BAND_HI_HZ: f32 = 16_000.0;
 const HOP_SECONDS: f32 = 0.010;
 /// Start-up time spent learning the background before anything is reported.
 const WARMUP_SECONDS: f32 = 0.3;
+/// A band that just had an onset feeds no sustained glow for this long: what
+/// follows a shot in that band is its echo, not an engine.
+const ECHO_HOLD_SECONDS: f32 = 1.5;
+/// A direction must stay sustained this long before it is drawn. Engines hum
+/// for seconds; tails and short noises do not last.
+const SUSTAINED_PERSIST_SECONDS: f32 = 0.6;
+/// Raw per-sector level that counts as "still sustained" for persistence.
+const SUSTAINED_ON: f32 = 0.02;
 /// Onset bands within this angle of a cluster join it.
 const CLUSTER_DEG: f32 = 30.0;
 /// A new cluster this close to an event that started in the last few frames is
@@ -202,6 +210,10 @@ pub struct Engine {
     sources: Vec<Source>,
     sustained: Vec<f32>,
     sustained_target: Vec<f32>,
+    /// Hops each sector has stayed above `SUSTAINED_ON`.
+    sustained_run: Vec<u32>,
+    /// Frame of each band's last onset (0 = none yet).
+    band_last_onset: [u64; NUM_BANDS],
 }
 
 fn db(x: f32) -> f32 {
@@ -272,6 +284,8 @@ impl Engine {
             sources: Vec::new(),
             sustained: vec![0.0; SECTORS],
             sustained_target: vec![0.0; SECTORS],
+            sustained_run: vec![0; SECTORS],
+            band_last_onset: [0; NUM_BANDS],
             layout,
         }
     }
@@ -401,6 +415,7 @@ impl Engine {
             if o < attack_thr || total_db[b] - self.floor_db[b] < gate_db {
                 continue;
             }
+            self.band_last_onset[b] = self.frame;
             for c in 0..ch {
                 amps[c] = (self.e[c][b] - self.eref[c][b]).max(0.0).sqrt();
             }
@@ -572,8 +587,13 @@ impl Engine {
             *v = 0.0;
         }
         if params.sustained {
+            let echo_hold = (ECHO_HOLD_SECONDS / HOP_SECONDS) as u64;
             for b in 0..NUM_BANDS {
                 if onset[b] >= attack_thr {
+                    continue;
+                }
+                let last = self.band_last_onset[b];
+                if last > 0 && self.frame - last < echo_hold {
                     continue;
                 }
                 let x = total_db[b] - self.floor_db[b] - 6.0 - (1.0 - sens) * 6.0;
@@ -598,8 +618,11 @@ impl Engine {
                 }
             }
         }
+        let persist = (SUSTAINED_PERSIST_SECONDS / HOP_SECONDS) as u32;
         for s in 0..SECTORS {
-            let t = self.sustained_target[s].min(1.0);
+            let raw = self.sustained_target[s].min(1.0);
+            self.sustained_run[s] = if raw >= SUSTAINED_ON { self.sustained_run[s] + 1 } else { 0 };
+            let t = if self.sustained_run[s] >= persist { raw } else { 0.0 };
             let cur = self.sustained[s];
             let a = if t > cur { 0.08 } else { 0.03 };
             self.sustained[s] = cur + a * (t - cur);
@@ -818,11 +841,9 @@ mod tests {
     use super::*;
 
     /// Noise burst panned by VBAP between two speakers of a 7.1 layout.
-    fn burst_71(sr: u32, angle: f32, start: f32, dur: f32, total: f32, amp: f32) -> Vec<f32> {
+    /// VBAP gains for a 7.1 layout: the adjacent speaker pair around `angle`.
+    fn pan_gains_71(angle: f32) -> Vec<f32> {
         let l = Layout::for_channels(8);
-        let frames = (sr as f32 * total) as usize;
-        let mut out = vec![0.0f32; frames * 8];
-        // pick adjacent pair
         let dirs = &l.directional;
         let mut gains = vec![0.0f32; 8];
         for i in 0..dirs.len() {
@@ -845,6 +866,13 @@ mod tests {
                 break;
             }
         }
+        gains
+    }
+
+    fn burst_71(sr: u32, angle: f32, start: f32, dur: f32, total: f32, amp: f32) -> Vec<f32> {
+        let frames = (sr as f32 * total) as usize;
+        let mut out = vec![0.0f32; frames * 8];
+        let gains = pan_gains_71(angle);
         let mut seed = 12345u32;
         let s0 = (start * sr as f32) as usize;
         let s1 = ((start + dur) * sr as f32) as usize;
@@ -939,5 +967,75 @@ mod tests {
                 events.iter().map(|e| (e.t, e.angle)).collect::<Vec<_>>()
             );
         }
+    }
+
+    fn max_sustained_after(eng: &mut Engine, audio: &[f32], from_s: f32) -> f32 {
+        let params = EngineParams::default();
+        let cls = Classifier::empty();
+        let block = 480 * 8;
+        let mut m = 0.0f32;
+        for (i, chunk) in audio.chunks(block).enumerate() {
+            eng.process(chunk, &params, &cls);
+            if i as f32 * 0.01 >= from_s {
+                m = m.max(eng.sustained().into_iter().fold(0.0, f32::max));
+            }
+        }
+        m
+    }
+
+    /// A steady engine-like hum from the right must still light the
+    /// sustained layer, once it has lasted.
+    #[test]
+    fn steady_hum_lights_sustained() {
+        let sr = 48_000usize;
+        let gains = pan_gains_71(90.0);
+        let mut audio = vec![0.0f32; sr * 4 * 8];
+        for i in sr / 2..sr * 4 {
+            let t = i as f32 / sr as f32;
+            let x: f32 = [110.0f32, 220.0, 330.0, 440.0, 880.0, 1760.0]
+                .iter()
+                .map(|f| (2.0 * std::f32::consts::PI * f * t).sin())
+                .sum::<f32>()
+                * 0.03;
+            for c in 0..8 {
+                audio[i * 8 + c] = x * gains[c];
+            }
+        }
+        let mut eng = Engine::new(sr as u32, 8);
+        let m = max_sustained_after(&mut eng, &audio, 2.0);
+        assert!(m > 0.05, "hum gave sustained {m}");
+    }
+
+    /// The echo tail after a shot must not light the sustained layer.
+    #[test]
+    fn shot_echo_does_not_light_sustained() {
+        let sr = 48_000usize;
+        let gains = pan_gains_71(-40.0);
+        let mut seed = 0x9e37_79b9u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut audio = vec![0.0f32; sr * 4 * 8];
+        // Three shots, each a sharp burst with a 1.2 s exponential tail
+        // (outdoor echo), the tail starting 12 dB under the shot.
+        for shot in [0.8f32, 1.6, 2.4] {
+            let start = (shot * sr as f32) as usize;
+            for k in 0..(sr * 12 / 10) {
+                let i = start + k;
+                if i >= sr * 4 {
+                    break;
+                }
+                let t = k as f32 / sr as f32;
+                let env = if t < 0.03 { 0.6 } else { 0.15 * (-t / 0.35).exp() };
+                let x = env * noise();
+                for c in 0..8 {
+                    audio[i * 8 + c] += x * gains[c];
+                }
+            }
+        }
+        let mut eng = Engine::new(sr as u32, 8);
+        let m = max_sustained_after(&mut eng, &audio, 0.5);
+        assert!(m < 0.016, "echo gave sustained {m}");
     }
 }
